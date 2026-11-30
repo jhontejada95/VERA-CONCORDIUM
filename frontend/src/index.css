@@ -1,0 +1,124 @@
+@import "tailwindcss";
+
+/* Light mode colors - Defined at root level (Tailwind v4 + shadcn/ui pattern) */
+:root {
+  --background: hsl(210 33% 98%);
+  --foreground: hsl(212 42% 11%);
+  --card: hsl(0 0% 100%);
+  --card-foreground: hsl(212 42% 11%);
+  --popover: hsl(0 0% 100%);
+  --popover-foreground: hsl(212 42% 11%);
+  --primary: hsl(161 94% 31%);
+  --primary-foreground: hsl(0 0% 100%);
+  --secondary: hsl(210 30% 93%);
+  --secondary-foreground: hsl(212 42% 14%);
+  --muted: hsl(210 28% 93%);
+  --muted-foreground: hsl(215 18% 42%);
+  --accent: hsl(204 86% 94%);
+  --accent-foreground: hsl(204 80% 24%);
+  --destructive: hsl(349 82% 52%);
+  --destructive-foreground: hsl(0 0% 100%);
+  --success: hsl(161 94% 31%);
+  --success-foreground: hsl(0 0% 100%);
+  --warning: hsl(38 92% 45%);
+  --warning-foreground: hsl(212 42% 11%);
+  --info: hsl(204 94% 44%);
+  --info-foreground: hsl(0 0% 100%);
+  --border: hsl(213 24% 86%);
+  --input: hsl(213 24% 86%);
+  --ring: hsl(161 94% 31%);
+  --radius: 0.75rem;
+
+  --chart-1: hsl(161 94% 31%);
+  --chart-2: hsl(204 94% 44%);
+  --chart-3: hsl(38 92% 48%);
+  --chart-4: hsl(349 82% 52%);
+  --chart-5: hsl(262 72% 55%);
+}
+
+/* Dark mode colors - VERA Concordium theme */
+.dark {
+  --background: hsl(210 41% 7%);
+  --foreground: hsl(214 32% 91%);
+  --card: hsl(207 39% 11%);
+  --card-foreground: hsl(214 32% 91%);
+  --popover: hsl(207 39% 11%);
+  --popover-foreground: hsl(214 32% 91%);
+  --primary: hsl(162 100% 41%);
+  --primary-foreground: hsl(158 80% 7%);
+  --secondary: hsl(209 39% 15%);
+  --secondary-foreground: hsl(214 32% 91%);
+  --muted: hsl(209 39% 15%);
+  --muted-foreground: hsl(213 17% 62%);
+  --accent: hsl(209 39% 17%);
+  --accent-foreground: hsl(162 100% 41%);
+  --destructive: hsl(349 100% 65%);
+  --destructive-foreground: hsl(0 0% 100%);
+  --success: hsl(162 100% 41%);
+  --success-foreground: hsl(158 80% 7%);
+  --warning: hsl(38 92% 55%);
+  --warning-foreground: hsl(210 41% 7%);
+  --info: hsl(204 100% 50%);
+  --info-foreground: hsl(210 41% 7%);
+  --border: hsl(208 36% 18%);
+  --input: hsl(208 36% 18%);
+  --ring: hsl(162 100% 41%);
+
+  --chart-1: hsl(162 100% 41%);
+  --chart-2: hsl(204 100% 50%);
+  --chart-3: hsl(38 92% 55%);
+  --chart-4: hsl(349 100% 65%);
+  --chart-5: hsl(268 83% 68%);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}

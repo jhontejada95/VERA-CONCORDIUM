@@ -76,8 +76,11 @@ Los reportes ambientales tradicionales y los sistemas de incentivos ecológicos 
     7. `settlement` — Liquidación
   - **Policy Engine Determinista (`vera_core/policy_engine.py`)**: Evalúa integridad de `content_hash` / `batch_hash` / `evidence_root`, cobertura mínima (`VERA_MIN_COVERAGE_RATIO`), vigencia de calibración (`VERA_MAX_CALIBRATION_AGE_HOURS`), protección anti-replay (`idempotency_key`) y umbrales específicos de cada escenario.
   - **Agente Explicable (`vera_core/agent.py`)**: `VeraAgent` nunca decide pagos de forma arbitraria; traduce el veredicto del `PolicyEngine` a resúmenes en español, propone acciones de mitigación y genera `VoluntaryReport` en JSON/Markdown.
-- **Backend FastAPI & Dashboard (`main.py` y `templates/home_page/index.html`)**:
-  - Expone la interfaz web interactiva, la Agent Card pública en `/.well-known/agent-card.json`, los endpoints de escenarios (`/api/scenarios/home-air`, `/api/scenarios/business`) y la ingesta de telemetría IoT (`POST /api/telemetry`) respaldada por SQLite local por defecto (`SQLITE_DB_PATH`).
+- **Frontend React Moderno (`frontend/`)**:
+  - Construido con **React 19 + Vite + TypeScript + Tailwind CSS v4 + Recharts**, validado mediante análisis AST (`scripts/validate-all.mjs` siguiendo las reglas de `react:components` y `tailwind-v4-shadcn`).
+  - Arquitectura modular (`src/hooks/useVeraDashboard.ts`, `src/data/mockData.ts`, `src/components/ui/*` y 9 componentes de dominio) con soporte claro/oscuro (`ThemeProvider`).
+- **Backend FastAPI (`main.py`)**:
+  - Expone la API REST (`/api/status`, `/api/scenarios/home-air`, `/api/scenarios/business`, `POST /api/settle`, `POST /api/telemetry`, `GET /api/telemetry/recent`), la Agent Card pública en `/.well-known/agent-card.json` y sirve el bundle compilado de React (`frontend/dist/`). Respaldado por SQLite local por defecto (`SQLITE_DB_PATH`).
 
 ---
 
@@ -133,7 +136,7 @@ cp .env.example .env
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install fastapi uvicorn python-dotenv jinja2 httpx
+pip install fastapi uvicorn python-dotenv httpx
 ```
 
 ### Paso 3: Instalar y Compilar `concordium-bridge` (TypeScript)
@@ -144,6 +147,23 @@ npm install
 npm run build
 cd ..
 ```
+
+### Paso 4: Instalar, Validar y Compilar el Frontend React (`frontend/`)
+
+1. Copia la plantilla de variables del frontend si deseas personalizar puerto o URL base en desarrollo:
+   ```bash
+   cp frontend/.env.example frontend/.env
+   ```
+2. Instala dependencias, ejecuta la validación AST de componentes y compila el bundle de producción para que FastAPI lo sirva en `http://localhost:8086/`:
+   ```bash
+   cd frontend
+   npm install
+   npm run validate:all
+   npm run typecheck
+   npm run build
+   cd ..
+   ```
+   *(Para desarrollo con recarga en caliente en `http://localhost:5173/`, ejecuta `npm run dev` dentro de `frontend/` mientras FastAPI corre en el puerto `8086`).*
 
 ---
 
@@ -190,12 +210,14 @@ O directamente con `uvicorn`:
 uvicorn main:app --host 0.0.0.0 --port 8086 --reload
 ```
 
-Endpoints disponibles tras el arranque:
-- **Dashboard Web**: `http://localhost:8086/`
+Endpoints y rutas disponibles tras el arranque:
+- **Dashboard React (SPA compilado)**: `http://localhost:8086/` (o `http://localhost:5173/` en modo `npm run dev`)
+- **Estado del Agente y Contratos**: `GET /api/status`
 - **Agent Card CIS-8004**: `http://localhost:8086/.well-known/agent-card.json`
-- **Escenario Home Air**: `GET /api/scenarios/home-air` (soporta `?expired=true`, `?tampered=true`, `?incomplete=true`)
-- **Escenario Business**: `GET /api/scenarios/business` (soporta `?tampered=true`, `?incomplete=true`)
-- **Ingesta de Telemetría IoT**: `POST /api/telemetry` con cabecera `Authorization: Bearer <API_AUTH_TOKEN>`.
+- **Escenario Home Air**: `GET /api/scenarios/home-air` (soporta `?variant=`, `?expired=true`, `?tampered=true`, `?incomplete=true`, `?replay=true`)
+- **Escenario Business**: `GET /api/scenarios/business` (soporta `?variant=`, `?blocked=true`, `?tampered=true`, `?incomplete=true`, `?replay=true`)
+- **Liquidación Idempotente**: `POST /api/settle` (con protección anti-replay en SQLite)
+- **Ingesta y Consulta de Telemetría IoT**: `POST /api/telemetry` (cabecera `Authorization: Bearer <API_AUTH_TOKEN>`) y `GET /api/telemetry/recent`.
 
 ---
 
