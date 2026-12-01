@@ -122,11 +122,13 @@ export interface ScenarioResponse {
 
 export interface SettlementResponse {
   readonly settled: boolean;
+  readonly mode?: 'testnet_simulated' | 'testnet_live';
   readonly status: PolicyStatusKind;
   readonly reason: string;
   readonly evidence_id: string;
   readonly policy_hash: string;
   readonly tx_hash?: string;
+  readonly evidence_tx_hash?: string | null;
   readonly amount_micro_ccd?: number;
   readonly recipient?: string;
   readonly evaluation: PolicyEvaluation;
