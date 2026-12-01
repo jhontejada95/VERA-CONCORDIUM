@@ -785,6 +785,109 @@ async def get_recent_telemetry(limit: int = Query(20, ge=1, le=200)) -> Dict[str
     return {"count": len(rows), "records": rows}
 
 
+class DailyBatchRequest(BaseModel):
+    """Parámetros opcionales para el lote diario programado de continuidad en Testnet."""
+
+    date: Optional[str] = None
+    readings_count: int = 4
+    settle_onchain: bool = True
+
+
+@app.post("/api/cron/daily-batch")
+async def run_daily_batch(
+    payload: Optional[DailyBatchRequest] = None,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Ejecuta un lote diario idempotente (telemetría + Home Air + Business) para continuidad en Testnet.
+
+    Requiere cabecera `Authorization: Bearer <API_AUTH_TOKEN>`. Todas las lecturas
+    generadas automáticamente se marcan explícitamente como `synthetic_declared`.
+    """
+    expected_token = os.environ.get("API_AUTH_TOKEN", "your_secure_random_api_token_here")
+    token = authorization.split(" ", 1)[1] if (authorization and authorization.startswith("Bearer ")) else None
+    if not token or token != expected_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token no autorizado")
+
+    req = payload or DailyBatchRequest()
+    now_utc = datetime.now(timezone.utc)
+    day_str = (req.date or now_utc.strftime("%Y-%m-%d")).strip()
+    readings_count = max(1, min(12, req.readings_count))
+
+    # Variación determinista suave por día para que cada fecha muestre lecturas realistas
+    day_seed = int(hashlib.sha256(day_str.encode("utf-8")).hexdigest()[:6], 16)
+    base_ts = int(now_utc.timestamp())
+    init_db()
+    conn = sqlite3.connect(_get_sqlite_path())
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COALESCE(MAX(sequence), 0) FROM telemetry")
+        last_seq = int(cursor.fetchone()[0])
+        for idx in range(readings_count):
+            seq = last_seq + idx + 1
+            wave = [322.0, 585.0, 440.0, 334.0][idx % 4]
+            jitter = ((day_seed + idx * 17) % 19) - 9
+            raw_val = round(wave + jitter * 0.7, 1)
+            cursor.execute(
+                """
+                INSERT INTO telemetry (device_id, source_type, sensor_model, raw_signal, lat, lon, sequence, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "esp8266-mq135-vera-01",
+                    "synthetic_declared",
+                    "MQ-135-raw",
+                    raw_val,
+                    6.244203,
+                    -75.581211,
+                    seq,
+                    base_ts - (readings_count - 1 - idx) * 900,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    home_key = f"vera-daily-home-{day_str}"
+    business_key = f"vera-daily-business-{day_str}"
+
+    home_res: Dict[str, Any] = {"skipped": True}
+    business_res: Dict[str, Any] = {"skipped": True}
+    if req.settle_onchain:
+        home_out = await settle_scenario(
+            SettleRequest(scenario="home_air", variant="valid", idempotency_key=home_key)
+        )
+        business_out = await settle_scenario(
+            SettleRequest(scenario="business", variant="eligible", idempotency_key=business_key)
+        )
+        home_res = {
+            "settled": home_out["settled"],
+            "mode": home_out.get("mode"),
+            "status": home_out["status"],
+            "evidence_id": home_out["evidence_id"],
+            "evidence_tx_hash": home_out.get("evidence_tx_hash"),
+            "tx_hash": home_out.get("tx_hash"),
+            "reason": home_out.get("reason"),
+        }
+        business_res = {
+            "settled": business_out["settled"],
+            "mode": business_out.get("mode"),
+            "status": business_out["status"],
+            "evidence_id": business_out["evidence_id"],
+            "evidence_tx_hash": business_out.get("evidence_tx_hash"),
+            "tx_hash": business_out.get("tx_hash"),
+            "reason": business_out.get("reason"),
+        }
+
+    return {
+        "status": "ok",
+        "date": day_str,
+        "source_type": "synthetic_declared",
+        "telemetry_inserted": readings_count,
+        "home_air": home_res,
+        "business": business_res,
+    }
+
+
 @app.get("/", include_in_schema=False)
 async def serve_spa_root():
     """Sirve el bundle compilado de React (Vite) o indica cómo compilarlo."""
