@@ -10,9 +10,10 @@ import hashlib
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
@@ -34,6 +35,92 @@ BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
 IMG_DIR = BASE_DIR / "img"
+BRIDGE_SETTLE_CLI = BASE_DIR / "concordium-bridge" / "dist" / "settleCli.js"
+
+
+def _has_agent_credentials() -> bool:
+    """Verifica si existen credenciales configuradas para firmar transacciones en Testnet."""
+    key_path = os.environ.get("CONCORDIUM_AGENT_PRIVATE_KEY_PATH", "").strip()
+    has_key_path = bool(key_path and Path(key_path).is_file())
+    has_raw_key = bool(os.environ.get("CONCORDIUM_AGENT_PRIVATE_KEY", "").strip())
+    return has_key_path or has_raw_key
+
+
+def _is_live_settlement_enabled() -> bool:
+    """Activa liquidación on-chain real solo cuando hay credenciales y CONCORDIUM_LIVE_SETTLEMENT=true."""
+    return _env_bool("CONCORDIUM_LIVE_SETTLEMENT", False) and _has_agent_credentials()
+
+
+def _submit_onchain_settlement(
+    *,
+    evidence_id: str,
+    evidence_root: str,
+    policy_hash: str,
+    source_classification: str,
+    recipient: str,
+    amount_micro_ccd: int,
+    metadata_uri: str,
+    calibration_hours: int,
+    reward_pool_index: Optional[int] = None,
+    reward_pool_subindex: int = 0,
+) -> Tuple[str, Optional[str]]:
+    """Invoca concordium-bridge/dist/settleCli.js para registrar evidencia y liquidar en Concordium Testnet."""
+    if not BRIDGE_SETTLE_CLI.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="concordium-bridge no está compilado. Ejecuta: cd concordium-bridge && npm run build",
+        )
+
+    expires_at_ms = int(
+        (datetime.now(timezone.utc) + timedelta(hours=max(1, calibration_hours))).timestamp() * 1000
+    )
+    cli_payload: Dict[str, Any] = {
+        "evidence_id": evidence_id,
+        "evidence_root": evidence_root,
+        "policy_hash": policy_hash,
+        "source_type": "physical" if source_classification == "physical" else "synthetic",
+        "calibration_expires_at_ms": expires_at_ms,
+        "metadata_uri": metadata_uri,
+        "recipient": recipient,
+        "amount_micro_ccd": amount_micro_ccd,
+        "register_evidence": True,
+    }
+    if reward_pool_index is not None:
+        cli_payload["reward_pool_index"] = reward_pool_index
+        cli_payload["reward_pool_subindex"] = reward_pool_subindex
+    timeout_seconds = _env_int("CONCORDIUM_BRIDGE_TIMEOUT_SECONDS", 60)
+    node_bin = os.environ.get("NODE_BIN", "node")
+
+    try:
+        proc = subprocess.run(
+            [node_bin, str(BRIDGE_SETTLE_CLI)],
+            input=json.dumps(cli_payload),
+            text=True,
+            capture_output=True,
+            cwd=str(BASE_DIR),
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Tiempo de espera agotado al confirmar transacción en Concordium Testnet",
+        ) from exc
+
+    stdout = (proc.stdout or "").strip()
+    try:
+        parsed = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError:
+        parsed = {}
+
+    if proc.returncode != 0 or not parsed.get("ok") or not parsed.get("tx_hash"):
+        err_msg = parsed.get("error") or (proc.stderr or "").strip() or "Error ejecutando concordium-bridge"
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Fallo en liquidación on-chain Concordium: {err_msg}",
+        )
+
+    return str(parsed["tx_hash"]), parsed.get("evidence_tx_hash")
 
 
 def _get_sqlite_path() -> str:
@@ -102,6 +189,50 @@ def init_db(db_path: Optional[str] = None) -> None:
             )
             """
         )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_telemetry_if_empty(db_path: Optional[str] = None) -> None:
+    """Precarga lecturas desde VERA_SENSOR_BATCH_PATH si la tabla telemetry está vacía."""
+    if not _env_bool("VERA_SEED_DEMO_TELEMETRY", False):
+        return
+    batch_path_raw = os.environ.get("VERA_SENSOR_BATCH_PATH", "./data/sample_sensor_batch.json").strip()
+    batch_file = Path(batch_path_raw)
+    if not batch_file.is_absolute():
+        batch_file = BASE_DIR / batch_file
+    if not batch_file.is_file():
+        return
+
+    target = db_path or _get_sqlite_path()
+    conn = sqlite3.connect(target)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(1) FROM telemetry")
+        if int(cursor.fetchone()[0]) > 0:
+            return
+        data = json.loads(batch_file.read_text(encoding="utf-8"))
+        device_id = str(data.get("device_id", "esp8266-mq135-vera-01"))
+        source_type = str(data.get("source_type", "synthetic_declared"))
+        sensor_model = str(data.get("sensor_model", "MQ-135-raw"))
+        for item in data.get("readings", []):
+            cursor.execute(
+                """
+                INSERT INTO telemetry (device_id, source_type, sensor_model, raw_signal, lat, lon, sequence, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(item.get("device_id", device_id)),
+                    str(item.get("source_type", source_type)),
+                    str(item.get("sensor_model", sensor_model)),
+                    float(item.get("raw_signal", 0.0)),
+                    float(item.get("lat", 0.0)),
+                    float(item.get("lon", 0.0)),
+                    int(item.get("sequence", 0)),
+                    int(item.get("timestamp", 0)),
+                ),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -343,6 +474,7 @@ if FRONTEND_ASSETS_DIR.is_dir():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_ASSETS_DIR)), name="assets")
 
 init_db()
+_seed_telemetry_if_empty()
 
 
 @app.get("/.well-known/agent-card.json")
@@ -371,8 +503,6 @@ async def get_status() -> Dict[str, Any]:
     card = _build_agent_card(cfg)
     cis8_index = _env_int("CONCORDIUM_CIS8_INDEX", 1003)
     cis8_subindex = _env_int("CONCORDIUM_CIS8_SUBINDEX", 0)
-    has_key_path = bool(os.environ.get("CONCORDIUM_AGENT_PRIVATE_KEY_PATH") and Path(os.environ["CONCORDIUM_AGENT_PRIVATE_KEY_PATH"]).is_file())
-    has_raw_key = bool(os.environ.get("CONCORDIUM_AGENT_PRIVATE_KEY"))
 
     return {
         "agent_id": cfg.agent_id,
@@ -398,7 +528,7 @@ async def get_status() -> Dict[str, Any]:
         },
         "agent_card_hash": _agent_card_sha256(card),
         "explorer_base_url": os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io"),
-        "mode": "testnet_live" if (has_key_path or has_raw_key) else "testnet_simulated",
+        "mode": "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated",
     }
 
 
@@ -500,17 +630,44 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
     )
 
     tx_hash: Optional[str] = None
+    evidence_tx_hash: Optional[str] = None
+    settlement_mode = "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated"
     settled = False
     if pre_result.payout_eligible:
-        tx_hash = sha256_hex(
-            {
-                "evidence_id": evidence_id,
-                "policy_hash": pre_result.policy_hash,
-                "evidence_root": pre_result.evidence_root,
-                "recipient": cfg.concordium_agent_account,
-                "amount_micro_ccd": reward_amount,
-            }
-        )
+        if settlement_mode == "testnet_live":
+            public_url = os.environ.get("VERA_AGENT_PUBLIC_URL", "http://localhost:8086").rstrip("/")
+            target_pool_index = (
+                _env_int("CONCORDIUM_BUSINESS_REWARD_POOL_INDEX", cfg.reward_pool_index)
+                if payload.scenario == "business"
+                else cfg.reward_pool_index
+            )
+            target_pool_subindex = (
+                _env_int("CONCORDIUM_BUSINESS_REWARD_POOL_SUBINDEX", cfg.reward_pool_subindex)
+                if payload.scenario == "business"
+                else cfg.reward_pool_subindex
+            )
+            tx_hash, evidence_tx_hash = _submit_onchain_settlement(
+                evidence_id=evidence_id,
+                evidence_root=pre_result.evidence_root,
+                policy_hash=pre_result.policy_hash,
+                source_classification=bundle.source_classification,
+                recipient=cfg.concordium_agent_account,
+                amount_micro_ccd=reward_amount,
+                metadata_uri=f"{public_url}/.well-known/agent-card.json#{evidence_id}",
+                calibration_hours=cfg.max_calibration_age_hours,
+                reward_pool_index=target_pool_index,
+                reward_pool_subindex=target_pool_subindex,
+            )
+        else:
+            tx_hash = sha256_hex(
+                {
+                    "evidence_id": evidence_id,
+                    "policy_hash": pre_result.policy_hash,
+                    "evidence_root": pre_result.evidence_root,
+                    "recipient": cfg.concordium_agent_account,
+                    "amount_micro_ccd": reward_amount,
+                }
+            )
         _save_settlement_in_db(
             evidence_id=evidence_id,
             settlement_status="SETTLED",
@@ -532,6 +689,7 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
 
     response_payload: Dict[str, Any] = {
         "settled": settled,
+        "mode": settlement_mode,
         "status": evaluation["status"],
         "evidence_id": evidence_id,
         "policy_hash": evaluation["policy_hash"],
@@ -543,6 +701,7 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
         response_payload.update(
             {
                 "tx_hash": tx_hash,
+                "evidence_tx_hash": evidence_tx_hash,
                 "amount_micro_ccd": reward_amount,
                 "recipient": cfg.concordium_agent_account,
                 "reason": evaluation["reason"],
@@ -605,6 +764,7 @@ async def receive_telemetry(
 async def get_recent_telemetry(limit: int = Query(20, ge=1, le=200)) -> Dict[str, Any]:
     """Devuelve las últimas lecturas registradas en SQLite `telemetry`."""
     init_db()
+    _seed_telemetry_if_empty()
     conn = sqlite3.connect(_get_sqlite_path())
     conn.row_factory = sqlite3.Row
     try:

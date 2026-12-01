@@ -114,6 +114,16 @@ Los reportes ambientales tradicionales y los sistemas de incentivos ecológicos 
 
 ---
 
+## 4.1 Contratos Verificados en Concordium Testnet
+
+| Contrato | Dirección On-Chain | Función | Explorador CCDScan |
+|---|---|---|---|
+| **`evidence_registry`** | `<13192, 0>` | Registro inmutable de `evidence_root`, tipo de fuente (`Physical` / `Synthetic`), expiración de calibración, anti-replay y revocación. | [Ver `<13192, 0>` en CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13192&dcontractAddressSubIndex=0) |
+| **`reward_pool` (Home Air)** | `<13193, 0>` | Pool fondeado (50 CCD), vinculado a `<13192, 0>` con `policy_hash` de Home Air y liquidación idempotente de 1 CCD. | [Ver `<13193, 0>` en CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13193&dcontractAddressSubIndex=0) |
+| **`reward_pool` (Business)** | `<13194, 0>` | Pool fondeado (50 CCD), vinculado a `<13192, 0>` con `policy_hash` de Business y liquidación idempotente de 2.5 CCD. | [Ver `<13194, 0>` en CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13194&dcontractAddressSubIndex=0) |
+
+---
+
 ## 5. Guía Paso a Paso de Instalación y Ejecución en Local
 
 ### Requisitos Previos

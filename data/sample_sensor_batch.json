@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "dataset_note": "Lote temporal reemplazable para demo de VERA Home Air (MQ-135 señal cruda ADC + GPS). Reemplazar con capturas reales del ESP8266 cuando estén disponibles.",
+  "device_id": "esp8266-mq135-vera-01",
+  "source_type": "synthetic_declared",
+  "sensor_model": "MQ-135-raw",
+  "readings": [
+    { "sequence": 1, "raw_signal": 318.0, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764072000 },
+    { "sequence": 2, "raw_signal": 322.5, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764073800 },
+    { "sequence": 3, "raw_signal": 329.0, "lat": 6.244204, "lon": -75.581210, "timestamp": 1764075600 },
+    { "sequence": 4, "raw_signal": 412.0, "lat": 6.244204, "lon": -75.581210, "timestamp": 1764077400 },
+    { "sequence": 5, "raw_signal": 568.5, "lat": 6.244203, "lon": -75.581212, "timestamp": 1764079200 },
+    { "sequence": 6, "raw_signal": 648.0, "lat": 6.244203, "lon": -75.581212, "timestamp": 1764081000 },
+    { "sequence": 7, "raw_signal": 612.0, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764082800 },
+    { "sequence": 8, "raw_signal": 524.0, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764084600 },
+    { "sequence": 9, "raw_signal": 438.5, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764086400 },
+    { "sequence": 10, "raw_signal": 374.0, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764088200 },
+    { "sequence": 11, "raw_signal": 342.0, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764090000 },
+    { "sequence": 12, "raw_signal": 331.5, "lat": 6.244203, "lon": -75.581211, "timestamp": 1764091800 }
+  ]
+}
