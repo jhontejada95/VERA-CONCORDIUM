@@ -1,0 +1,149 @@
+"""Pruebas de integración de la API FastAPI y servicio del frontend React."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import main
+
+
+class TestVeraFastApi(unittest.TestCase):
+    """Cubre endpoints REST, PolicyEngine vía HTTP, anti-replay SQLite y SPA React."""
+
+    def setUp(self) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._prev_db = os.environ.get("SQLITE_DB_PATH")
+        self._prev_token = os.environ.get("API_AUTH_TOKEN")
+        self.db_path = str(Path(self._tmp_dir.name) / "test_vera.db")
+        os.environ["SQLITE_DB_PATH"] = self.db_path
+        os.environ["API_AUTH_TOKEN"] = "test_secret_token_only"
+        main.init_db(self.db_path)
+        self.client = TestClient(main.app)
+
+    def tearDown(self) -> None:
+        if self._prev_db is None:
+            os.environ.pop("SQLITE_DB_PATH", None)
+        else:
+            os.environ["SQLITE_DB_PATH"] = self._prev_db
+
+        if self._prev_token is None:
+            os.environ.pop("API_AUTH_TOKEN", None)
+        else:
+            os.environ["API_AUTH_TOKEN"] = self._prev_token
+
+        self._tmp_dir.cleanup()
+
+    def test_status_and_agent_card(self) -> None:
+        status_res = self.client.get("/api/status")
+        self.assertEqual(status_res.status_code, 200)
+        status_json = status_res.json()
+        self.assertIn("contracts", status_json)
+        self.assertIn("policy_hashes", status_json)
+        self.assertIn("home_air", status_json["policy_hashes"])
+        self.assertIn("business", status_json["policy_hashes"])
+        self.assertEqual(len(status_json["agent_card_hash"]), 64)
+
+        card_res = self.client.get("/.well-known/agent-card.json")
+        self.assertEqual(card_res.status_code, 200)
+        card_hash = card_res.headers.get("X-Agent-Card-Hash", "")
+        self.assertEqual(len(card_hash), 64)
+        self.assertEqual(card_hash, status_json["agent_card_hash"])
+        card_json = card_res.json()
+        self.assertEqual(card_json["type"], "https://eips.ethereum.org/EIPS/eip-8004#registration-v1")
+
+    def test_home_air_four_cases(self) -> None:
+        cases = [
+            ("", "ELIGIBLE", True, 48),
+            ("?expired=true", "BLOCKED", False, 48),
+            ("?incomplete=true", "INCOMPLETE", False, None),
+            ("?tampered=true", "TAMPERED", False, 48),
+        ]
+        for query, expected_status, expected_payout, expected_len in cases:
+            res = self.client.get(f"/api/scenarios/home-air{query}")
+            self.assertEqual(res.status_code, 200, msg=f"Falló {query}")
+            body = res.json()
+            self.assertEqual(body["scenario"], "home_air")
+            self.assertEqual(body["evaluation"]["status"], expected_status)
+            self.assertEqual(body["evaluation"]["payout_eligible"], expected_payout)
+            if expected_len is not None:
+                self.assertEqual(len(body["readings"]), expected_len)
+
+    def test_business_four_cases(self) -> None:
+        cases = [
+            ("", "ELIGIBLE", True, 4),
+            ("?blocked=true", "BLOCKED", False, 4),
+            ("?incomplete=true", "INCOMPLETE", False, 3),
+            ("?tampered=true", "TAMPERED", False, 4),
+        ]
+        for query, expected_status, expected_payout, expected_zones in cases:
+            res = self.client.get(f"/api/scenarios/business{query}")
+            self.assertEqual(res.status_code, 200, msg=f"Falló {query}")
+            body = res.json()
+            self.assertEqual(body["scenario"], "business")
+            self.assertEqual(body["evaluation"]["status"], expected_status)
+            self.assertEqual(body["evaluation"]["payout_eligible"], expected_payout)
+            self.assertEqual(len(body["zones"]), expected_zones)
+
+    def test_settle_idempotency_and_anti_replay(self) -> None:
+        payload = {
+            "scenario": "home_air",
+            "variant": "valid",
+            "idempotency_key": "test-home-air-replay-001",
+        }
+        first = self.client.post("/api/settle", json=payload)
+        self.assertEqual(first.status_code, 200)
+        first_json = first.json()
+        self.assertTrue(first_json["settled"])
+        self.assertEqual(first_json["status"], "ELIGIBLE")
+        self.assertEqual(len(first_json["lineage"]), 7)
+        self.assertTrue(first_json["tx_hash"])
+
+        second = self.client.post("/api/settle", json=payload)
+        self.assertEqual(second.status_code, 200)
+        second_json = second.json()
+        self.assertFalse(second_json["settled"])
+        self.assertEqual(second_json["status"], "BLOCKED")
+
+    def test_telemetry_auth_and_recent(self) -> None:
+        sample = {
+            "device_id": "esp8266-test-01",
+            "source_type": "physical",
+            "sensor_model": "MQ-135-raw",
+            "raw_signal": 342.5,
+            "lat": 4.6144,
+            "lon": -74.1106,
+            "sequence": 1,
+        }
+        unauthorized = self.client.post("/api/telemetry", json=sample)
+        self.assertEqual(unauthorized.status_code, 401)
+
+        authorized = self.client.post(
+            "/api/telemetry",
+            json=sample,
+            headers={"Authorization": "Bearer test_secret_token_only"},
+        )
+        self.assertEqual(authorized.status_code, 200)
+        self.assertEqual(authorized.json()["status"], "success")
+
+        recent = self.client.get("/api/telemetry/recent?limit=5")
+        self.assertEqual(recent.status_code, 200)
+        recent_json = recent.json()
+        self.assertEqual(recent_json["count"], 1)
+        self.assertEqual(recent_json["records"][0]["device_id"], "esp8266-test-01")
+
+    def test_root_serves_react_spa_when_built(self) -> None:
+        dist_index = main.FRONTEND_DIST_DIR / "index.html"
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        if dist_index.is_file():
+            self.assertIn("text/html", res.headers.get("content-type", ""))
+            self.assertIn("VERA", res.text)
+
+
+if __name__ == "__main__":
+    unittest.main()
