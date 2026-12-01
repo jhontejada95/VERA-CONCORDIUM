@@ -1,5 +1,8 @@
 {
+  "redirects": [
+    { "source": "/deck", "destination": "/VERA-Pitch-Deck.pdf", "permanent": false }
+  ],
   "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
+    { "source": "/((?!.*\\.pdf$).*)", "destination": "/index.html" }
   ]
 }
