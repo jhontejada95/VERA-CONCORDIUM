@@ -136,6 +136,27 @@ class TestVeraFastApi(unittest.TestCase):
         self.assertEqual(recent_json["count"], 1)
         self.assertEqual(recent_json["records"][0]["device_id"], "esp8266-test-01")
 
+    def test_daily_batch_cron_auth_and_idempotency(self) -> None:
+        unauth = self.client.post("/api/cron/daily-batch", json={"date": "2026-12-01"})
+        self.assertEqual(unauth.status_code, 401)
+
+        headers = {"Authorization": "Bearer test_secret_token_only"}
+        first = self.client.post("/api/cron/daily-batch", json={"date": "2026-12-01"}, headers=headers)
+        self.assertEqual(first.status_code, 200)
+        d1 = first.json()
+        self.assertEqual(d1["status"], "ok")
+        self.assertEqual(d1["source_type"], "synthetic_declared")
+        self.assertEqual(d1["telemetry_inserted"], 4)
+        self.assertTrue(d1["home_air"]["settled"])
+        self.assertTrue(d1["business"]["settled"])
+
+        # Segundo llamado el mismo día debe ser bloqueado por anti-replay sin volver a pagar
+        second = self.client.post("/api/cron/daily-batch", json={"date": "2026-12-01"}, headers=headers)
+        self.assertEqual(second.status_code, 200)
+        d2 = second.json()
+        self.assertFalse(d2["home_air"]["settled"])
+        self.assertFalse(d2["business"]["settled"])
+
     def test_root_serves_react_spa_when_built(self) -> None:
         dist_index = main.FRONTEND_DIST_DIR / "index.html"
         res = self.client.get("/")
