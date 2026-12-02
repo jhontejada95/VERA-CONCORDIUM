@@ -223,3 +223,56 @@ export interface AgentCardState {
   readonly cardHash: string;
   readonly agentStatus: string;
 }
+
+export interface PeerCheckItem {
+  readonly id: string;
+  readonly name: string;
+  readonly passed: boolean;
+  readonly observed: string;
+  readonly expected: string;
+  readonly detail: string;
+}
+
+export interface PeerVerificationResponse {
+  readonly verified: boolean;
+  readonly agent_id: string;
+  readonly mode: string;
+  readonly passed_count: number;
+  readonly total_checks: number;
+  readonly decision: 'APPROVED' | 'REJECTED';
+  readonly reason: string;
+  readonly mcp_registry_url: string;
+  readonly checks: readonly PeerCheckItem[];
+}
+
+export interface X402DemoResponse {
+  readonly ok: boolean;
+  readonly mode?: 'testnet_live' | 'testnet_simulated';
+  readonly blocked_at_step?: string;
+  readonly reason?: string;
+  readonly verification: PeerVerificationResponse;
+  readonly steps?: readonly {
+    readonly step: number;
+    readonly title: string;
+    readonly status: string;
+    readonly amount_ccd?: number;
+    readonly tx_hash?: string;
+    readonly memo?: string;
+    readonly certificate_id?: string;
+  }[];
+  readonly certificate?: {
+    readonly certificate_id: string;
+    readonly policy_hash: string;
+    readonly evidence_root: string;
+    readonly policy_status: string;
+    readonly signature_sha256: string;
+    readonly x402_receipt: {
+      readonly tx_hash: string;
+      readonly tx_url: string;
+      readonly memo: string;
+      readonly amount_micro_ccd: number;
+      readonly asset: string;
+      readonly network: string;
+    };
+  };
+}

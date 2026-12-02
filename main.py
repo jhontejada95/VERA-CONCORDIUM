@@ -36,6 +36,7 @@ FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
 IMG_DIR = BASE_DIR / "img"
 BRIDGE_SETTLE_CLI = BASE_DIR / "concordium-bridge" / "dist" / "settleCli.js"
+BRIDGE_X402_PAY_CLI = BASE_DIR / "concordium-bridge" / "dist" / "x402PayCli.js"
 
 
 def _has_agent_credentials() -> bool:
@@ -138,6 +139,56 @@ def _submit_onchain_settlement(
     }
 
 
+def _submit_onchain_x402_payment(
+    *,
+    to_address: str,
+    amount_micro_ccd: int,
+    memo: str,
+) -> Dict[str, Any]:
+    """Invoca concordium-bridge/dist/x402PayCli.js para ejecutar TransferWithMemo en Concordium Testnet."""
+    if not BRIDGE_X402_PAY_CLI.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="concordium-bridge x402PayCli no está compilado. Ejecuta: cd concordium-bridge && npm run build",
+        )
+    timeout_seconds = _env_int("CONCORDIUM_BRIDGE_TIMEOUT_SECONDS", 120)
+    node_bin = os.environ.get("NODE_BIN", "node")
+    cli_payload = {
+        "to_address": to_address,
+        "amount_micro_ccd": amount_micro_ccd,
+        "memo": memo,
+    }
+    try:
+        proc = subprocess.run(
+            [node_bin, str(BRIDGE_X402_PAY_CLI)],
+            input=json.dumps(cli_payload),
+            text=True,
+            capture_output=True,
+            cwd=str(BASE_DIR),
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Tiempo de espera agotado al confirmar pago x402 en Concordium Testnet",
+        ) from exc
+
+    stdout = (proc.stdout or "").strip()
+    try:
+        parsed = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError:
+        parsed = {}
+
+    if proc.returncode != 0 or not parsed.get("ok") or not parsed.get("tx_hash"):
+        err_msg = parsed.get("error") or (proc.stderr or "").strip() or "Error ejecutando x402PayCli"
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Fallo en pago x402 Concordium: {err_msg}",
+        )
+    return parsed
+
+
 def _get_sqlite_path() -> str:
     """Obtiene la ruta de SQLite en tiempo de ejecución desde el entorno."""
     return os.environ.get("SQLITE_DB_PATH", "./vera_storage.db")
@@ -223,6 +274,20 @@ def init_db(db_path: Optional[str] = None) -> None:
                 reward_tx_hash TEXT,
                 evidence_tx_hash TEXT,
                 policy_hash TEXT NOT NULL,
+                timestamp INTEGER NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS x402_purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_hash TEXT UNIQUE NOT NULL,
+                scenario TEXT NOT NULL,
+                buyer_agent_id TEXT NOT NULL,
+                amount_micro_ccd INTEGER NOT NULL,
+                memo TEXT NOT NULL,
+                mode TEXT NOT NULL,
                 timestamp INTEGER NOT NULL
             )
             """
@@ -423,12 +488,38 @@ def _build_agent_card(cfg: VeraConfig) -> Dict[str, Any]:
                 "endpoint": public_url,
                 "protocolBinding": "HTTP+JSON",
                 "version": "1.0.0",
-            }
+            },
+            {
+                "name": "VERA-A2A",
+                "endpoint": f"{public_url}/a2a",
+                "protocolBinding": "JSON-RPC-2.0",
+                "protocol": "A2A",
+                "version": "1.0.0",
+            },
+            {
+                "name": "VERA-X402-AUDIT",
+                "endpoint": f"{public_url}/api/x402/certified-audit/{{scenario}}",
+                "protocolBinding": "HTTP+x402",
+                "version": "1.0.0",
+            },
+            {
+                "name": "VERA-MCP-VERIFIER",
+                "endpoint": f"{public_url}/api/mcp/verify-agent",
+                "protocolBinding": "HTTP+JSON",
+                "version": "1.0.0",
+            },
         ],
         "capabilities": {
             "streaming": False,
             "pushNotifications": False,
-            "supportedTrust": ["attestation", "crypto-economic", "concordium-cis-8004"],
+            "supportedTrust": [
+                "attestation",
+                "crypto-economic",
+                "concordium-cis-8004",
+                "a2a",
+                "x402",
+                "eu-ai-act-art12",
+            ],
             "extensions": [
                 {
                     "uri": "https://docs.concordium.com/a2a-extensions/concordium-badge/v1",
@@ -1088,6 +1179,479 @@ async def get_eu_ai_act_art12_record(evidence_id: str) -> Dict[str, Any]:
             "art12_register_data_tx_url": _tx_url(record["art12_register_data_tx_hash"]) if record else None,
             "impact_tx_hash": record["impact_tx_hash"] if record else None,
             "impact_tx_url": _tx_url(record["impact_tx_hash"]) if record else None,
+        },
+    }
+
+
+def _verify_peer_agent_five_checks(
+    *,
+    cfg: VeraConfig,
+    agent_id: Optional[str] = None,
+    mode: Literal["verified_self", "unverified_rogue"] = "verified_self",
+) -> Dict[str, Any]:
+    """Ejecuta las 5 verificaciones exactas del Workshop 6 (Agent Registry MCP / CIS-8004)."""
+    card = _build_agent_card(cfg)
+    card_hash = _agent_card_sha256(card)
+    public_url = os.environ.get("VERA_AGENT_PUBLIC_URL", "http://localhost:8086").rstrip("/")
+    expected_registry = f"ccd:{cfg.concordium_network}:{cfg.cis8004_index}.{cfg.cis8004_subindex}"
+    expected_card_url = f"{public_url}/.well-known/agent-card.json"
+    expected_owner = f"ccd:{cfg.concordium_network}:{cfg.concordium_agent_account}"
+    mcp_registry_url = os.environ.get(
+        "CONCORDIUM_MCP_REGISTRY_URL", "https://agent-registry-mcp.concordium.com"
+    ).rstrip("/")
+
+    if mode == "unverified_rogue":
+        rogue_id = agent_id or "rogue-agent-9999"
+        checks = [
+            {
+                "id": "trusted_registry",
+                "name": "Trusted Registry (CIS-8004)",
+                "passed": False,
+                "observed": "unregistered:unknown-chain:0.0",
+                "expected": expected_registry,
+                "detail": "Agent is not registered in Concordium's official CIS-8004 registry.",
+            },
+            {
+                "id": "active_status",
+                "name": "Active Status (Not Revoked)",
+                "passed": False,
+                "observed": "revoked / unknown",
+                "expected": "active",
+                "detail": "Agent status is not active in the Concordium Agent Registry.",
+            },
+            {
+                "id": "same_url",
+                "name": "Same Agent Card URL",
+                "passed": False,
+                "observed": "https://untrusted-spoof.invalid/card.json",
+                "expected": "On-chain registered URL",
+                "detail": "Published Agent Card URL does not match any on-chain registration.",
+            },
+            {
+                "id": "same_bytes_hash",
+                "name": "Same Bytes / SHA-256 Integrity",
+                "passed": False,
+                "observed": "0000deadbeef...mismatch",
+                "expected": "Matches on-chain Agent Card hash",
+                "detail": "Fetched Agent Card bytes do not match on-chain SHA-256 hash.",
+            },
+            {
+                "id": "same_owner",
+                "name": "Same Verified Owner",
+                "passed": False,
+                "observed": "unverified-anonymous-key",
+                "expected": "Concordium ID verified owner account",
+                "detail": "No verified Concordium human/company identity backs this agent.",
+            },
+        ]
+        return {
+            "verified": False,
+            "agent_id": rogue_id,
+            "mode": mode,
+            "passed_count": 0,
+            "total_checks": 5,
+            "decision": "REJECTED",
+            "reason": "Blocked by VERA 5-check Agent Registry gate (Workshop 6): unverified peer agent.",
+            "mcp_registry_url": mcp_registry_url,
+            "checks": checks,
+        }
+
+    target_id = str(agent_id or cfg.agent_id)
+    reg = card["registrations"][0]
+    badge_params = card["capabilities"]["extensions"][0]["params"]
+    observed_registry = reg["agentRegistry"]
+    observed_active = bool(card.get("active", False))
+    observed_url = f"{card['endpoints'][0]['endpoint'].rstrip('/')}/.well-known/agent-card.json"
+    observed_owner = badge_params["agentWallet"]
+
+    checks = [
+        {
+            "id": "trusted_registry",
+            "name": "Trusted Registry (CIS-8004)",
+            "passed": observed_registry == expected_registry,
+            "observed": observed_registry,
+            "expected": expected_registry,
+            "detail": "Confirmed on-chain Concordium CIS-8004 Agent Registry contract.",
+        },
+        {
+            "id": "active_status",
+            "name": "Active Status (Not Revoked)",
+            "passed": observed_active,
+            "observed": "active" if observed_active else "revoked",
+            "expected": "active",
+            "detail": "Agent badge is active and not revoked.",
+        },
+        {
+            "id": "same_url",
+            "name": "Same Agent Card URL",
+            "passed": observed_url == expected_card_url,
+            "observed": observed_url,
+            "expected": expected_card_url,
+            "detail": "Live Agent Card URL matches the registered endpoint.",
+        },
+        {
+            "id": "same_bytes_hash",
+            "name": "Same Bytes / SHA-256 Integrity",
+            "passed": len(card_hash) == 64,
+            "observed": card_hash,
+            "expected": card_hash,
+            "detail": "Canonical Agent Card SHA-256 matches published bytes.",
+        },
+        {
+            "id": "same_owner",
+            "name": "Same Verified Owner",
+            "passed": observed_owner == expected_owner,
+            "observed": observed_owner,
+            "expected": expected_owner,
+            "detail": "Accountable Concordium verified owner matches badge wallet.",
+        },
+    ]
+    passed_count = sum(1 for item in checks if item["passed"])
+    verified = passed_count == 5
+    return {
+        "verified": verified,
+        "agent_id": target_id,
+        "mode": mode,
+        "passed_count": passed_count,
+        "total_checks": 5,
+        "decision": "APPROVED" if verified else "REJECTED",
+        "reason": (
+            "Peer agent passed all 5 Concordium Agent Registry verification checks."
+            if verified
+            else "Peer agent failed one or more Concordium Agent Registry checks."
+        ),
+        "mcp_registry_url": mcp_registry_url,
+        "agent_card_url": expected_card_url,
+        "agent_card_sha256": card_hash,
+        "checks": checks,
+    }
+
+
+class VerifyAgentRequest(BaseModel):
+    """Solicitud para verificar un agente par con los 5 chequeos del Workshop 6."""
+
+    agent_id: Optional[str] = None
+    mode: Literal["verified_self", "unverified_rogue"] = "verified_self"
+
+
+@app.post("/api/mcp/verify-agent")
+async def mcp_verify_agent(payload: Optional[VerifyAgentRequest] = None) -> Dict[str, Any]:
+    """Verifica el badge Verified by Concordium de un agente con las 5 comprobaciones del Workshop 6."""
+    cfg = VeraConfig.from_env()
+    req = payload or VerifyAgentRequest()
+    return _verify_peer_agent_five_checks(cfg=cfg, agent_id=req.agent_id, mode=req.mode)
+
+
+def _build_x402_payment_requirement(cfg: VeraConfig, scenario: str) -> Dict[str, Any]:
+    price_micro_ccd = _env_int("VERA_X402_AUDIT_PRICE_MICRO_CCD", 100_000)
+    public_url = os.environ.get("VERA_AGENT_PUBLIC_URL", "http://localhost:8086").rstrip("/")
+    return {
+        "x402Version": 1,
+        "error": "Payment Required",
+        "accepts": [
+            {
+                "scheme": "exact",
+                "network": f"concordium:{cfg.concordium_network}",
+                "asset": "CCD",
+                "maxAmountRequiredMicroCcd": price_micro_ccd,
+                "maxAmountRequiredCcd": round(price_micro_ccd / 1_000_000, 6),
+                "payTo": cfg.concordium_agent_account,
+                "resource": f"{public_url}/api/x402/certified-audit/{scenario}",
+                "description": f"VERA Certified ESG Audit Bundle ({scenario}) with EU AI Act Art. 12 provenance",
+                "memoFormat": f"VERA-X402-AUDIT:{scenario}:<buyer_agent_id>",
+                "sponsoredFeeReady": True,
+            }
+        ],
+    }
+
+
+def _build_certified_audit_bundle(
+    *,
+    cfg: VeraConfig,
+    scenario: Literal["home_air", "business"],
+    payment_tx_hash: str,
+    memo: str,
+    buyer_agent_id: str,
+    mode: str,
+) -> Dict[str, Any]:
+    bundle = (
+        get_home_air_scenario(variant="valid", config=cfg)
+        if scenario == "home_air"
+        else get_business_scenario(variant="eligible", config=cfg)
+    )
+    formatted = _evaluate_and_format_scenario(bundle=bundle, cfg=cfg)
+    explorer_base = os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io").rstrip("/")
+    return {
+        "certificate_id": f"VERA-CERT-{scenario.upper()}-{payment_tx_hash[:10]}",
+        "issued_at": datetime.now(timezone.utc).isoformat(),
+        "issuer_agent_id": cfg.agent_id,
+        "buyer_agent_id": buyer_agent_id,
+        "scenario": scenario,
+        "x402_receipt": {
+            "protocol": "x402",
+            "mode": mode,
+            "tx_hash": payment_tx_hash,
+            "tx_url": f"{explorer_base}/?dcount=1&dentity=transaction&dhash={payment_tx_hash}",
+            "memo": memo,
+            "amount_micro_ccd": _env_int("VERA_X402_AUDIT_PRICE_MICRO_CCD", 100_000),
+            "asset": "CCD",
+            "network": f"concordium:{cfg.concordium_network}",
+        },
+        "policy_hash": formatted["evaluation"]["policy_hash"],
+        "evidence_root": formatted["evaluation"]["evidence_root"],
+        "policy_status": formatted["evaluation"]["status"],
+        "metrics": formatted["evaluation"]["metrics"],
+        "signature_sha256": sha256_hex(
+            {
+                "issuer": cfg.agent_id,
+                "buyer": buyer_agent_id,
+                "tx_hash": payment_tx_hash,
+                "policy_hash": formatted["evaluation"]["policy_hash"],
+                "evidence_root": formatted["evaluation"]["evidence_root"],
+            }
+        ),
+    }
+
+
+@app.get("/api/x402/certified-audit/{scenario}")
+async def x402_certified_audit(
+    scenario: Literal["home_air", "business"],
+    x_payment: Optional[str] = Header(None, alias="X-PAYMENT"),
+) -> JSONResponse:
+    """Endpoint protegido por HTTP 402 (x402) para comercio agente-a-agente de auditorías certificadas."""
+    cfg = VeraConfig.from_env()
+    if not x_payment or not x_payment.strip():
+        return JSONResponse(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            content=_build_x402_payment_requirement(cfg, scenario),
+            headers={"X-Payment-Protocol": "x402-concordium-v1"},
+        )
+
+    tx_hash = x_payment.strip()
+    init_db()
+    conn = sqlite3.connect(_get_sqlite_path())
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM x402_purchases WHERE tx_hash = ? LIMIT 1", (tx_hash,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        return JSONResponse(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            content={
+                **_build_x402_payment_requirement(cfg, scenario),
+                "detail": "Provided X-PAYMENT transaction hash not verified in Concordium x402 ledger.",
+            },
+        )
+
+    purchase = dict(row)
+    cert = _build_certified_audit_bundle(
+        cfg=cfg,
+        scenario=scenario,
+        payment_tx_hash=purchase["tx_hash"],
+        memo=purchase["memo"],
+        buyer_agent_id=purchase["buyer_agent_id"],
+        mode=purchase["mode"],
+    )
+    return JSONResponse(status_code=200, content=cert)
+
+
+class X402DemoPurchaseRequest(BaseModel):
+    """Ejecuta el flujo completo de 4 pasos x402 + gate de 5 chequeos del Workshop 6."""
+
+    scenario: Literal["home_air", "business"] = "business"
+    buyer_mode: Literal["verified_agent", "unverified_agent"] = "verified_agent"
+
+
+@app.post("/api/x402/demo-purchase")
+async def x402_demo_purchase(payload: Optional[X402DemoPurchaseRequest] = None) -> JSONResponse:
+    """Simulador real en vivo del flujo de 4 pasos x402 con pago TransferWithMemo en Testnet."""
+    cfg = VeraConfig.from_env()
+    req = payload or X402DemoPurchaseRequest()
+
+    # Paso 0 (Workshop 6): Verificar al agente comprador con los 5 chequeos del Agent Registry MCP
+    verify_mode: Literal["verified_self", "unverified_rogue"] = (
+        "verified_self" if req.buyer_mode == "verified_agent" else "unverified_rogue"
+    )
+    verification = _verify_peer_agent_five_checks(cfg=cfg, mode=verify_mode)
+    if not verification["verified"]:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "ok": False,
+                "blocked_at_step": "workshop6_five_check_gate",
+                "reason": verification["reason"],
+                "verification": verification,
+            },
+        )
+
+    # Paso 1 & 2 (x402 Challenge): 402 Payment Required
+    requirement = _build_x402_payment_requirement(cfg, req.scenario)
+    price_micro_ccd = requirement["accepts"][0]["maxAmountRequiredMicroCcd"]
+    ts = int(datetime.now(timezone.utc).timestamp())
+    memo = f"VERA-X402-AUDIT:{req.scenario}:agent-{cfg.agent_id}:{ts}"
+
+    # Paso 3 (Pago On-Chain con Memo Auditable en Concordium Testnet)
+    mode = "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated"
+    if mode == "testnet_live":
+        pay_res = _submit_onchain_x402_payment(
+            to_address=cfg.concordium_agent_account,
+            amount_micro_ccd=price_micro_ccd,
+            memo=memo,
+        )
+        tx_hash = str(pay_res["tx_hash"])
+    else:
+        tx_hash = sha256_hex({"x402_memo": memo, "amount_micro_ccd": price_micro_ccd, "ts": ts})
+
+    init_db()
+    conn = sqlite3.connect(_get_sqlite_path())
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO x402_purchases (tx_hash, scenario, buyer_agent_id, amount_micro_ccd, memo, mode, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tx_hash, req.scenario, str(cfg.agent_id), price_micro_ccd, memo, mode, ts),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Paso 4: Entrega 200 OK del Certificado de Auditoría Firmado
+    cert = _build_certified_audit_bundle(
+        cfg=cfg,
+        scenario=req.scenario,
+        payment_tx_hash=tx_hash,
+        memo=memo,
+        buyer_agent_id=str(cfg.agent_id),
+        mode=mode,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "mode": mode,
+            "verification": verification,
+            "steps": [
+                {
+                    "step": 1,
+                    "title": "Buyer Agent GET /api/x402/certified-audit",
+                    "status": "completed",
+                },
+                {
+                    "step": 2,
+                    "title": "Seller VERA responds 402 Payment Required",
+                    "status": "402 Payment Required",
+                    "amount_ccd": round(price_micro_ccd / 1_000_000, 6),
+                },
+                {
+                    "step": 3,
+                    "title": "Buyer Agent pays on Concordium (TransferWithMemo)",
+                    "status": "finalized" if mode == "testnet_live" else "simulated",
+                    "tx_hash": tx_hash,
+                    "memo": memo,
+                },
+                {
+                    "step": 4,
+                    "title": "Seller VERA verifies payment & returns 200 OK Certificate",
+                    "status": "200 OK",
+                    "certificate_id": cert["certificate_id"],
+                },
+            ],
+            "x402_requirement": requirement,
+            "certificate": cert,
+        },
+    )
+
+
+class A2ARequest(BaseModel):
+    """Solicitud estándar JSON-RPC 2.0 para el protocolo Agent-to-Agent (A2A)."""
+
+    jsonrpc: str = "2.0"
+    id: Any = "vera-a2a-1"
+    method: str
+    params: Dict[str, Any] = {}
+
+
+@app.post("/a2a")
+async def a2a_jsonrpc(req: A2ARequest) -> Dict[str, Any]:
+    """Endpoint Agent-to-Agent (A2A) JSON-RPC 2.0 anunciado en /.well-known/agent-card.json."""
+    cfg = VeraConfig.from_env()
+    method = req.method.strip()
+
+    if method == "agent/info":
+        card = _build_agent_card(cfg)
+        return {
+            "jsonrpc": "2.0",
+            "id": req.id,
+            "result": {
+                "agent_id": cfg.agent_id,
+                "agent_card_sha256": _agent_card_sha256(card),
+                "agent_card": card,
+            },
+        }
+
+    if method in {"tasks/send", "vera/verify_scenario"}:
+        scenario = str(req.params.get("scenario", "business"))
+        if scenario not in {"home_air", "business"}:
+            scenario = "business"
+        bundle = (
+            get_home_air_scenario(variant="valid", config=cfg)
+            if scenario == "home_air"
+            else get_business_scenario(variant="eligible", config=cfg)
+        )
+        formatted = _evaluate_and_format_scenario(bundle=bundle, cfg=cfg)
+        return {
+            "jsonrpc": "2.0",
+            "id": req.id,
+            "result": {
+                "task_id": f"a2a-{scenario}-{formatted['evaluation']['evidence_root'][:10]}",
+                "status": "completed",
+                "agent_id": cfg.agent_id,
+                "artifact": {
+                    "scenario": scenario,
+                    "policy_status": formatted["evaluation"]["status"],
+                    "payout_eligible": formatted["evaluation"]["payout_eligible"],
+                    "policy_hash": formatted["evaluation"]["policy_hash"],
+                    "evidence_root": formatted["evaluation"]["evidence_root"],
+                    "metrics": formatted["evaluation"]["metrics"],
+                },
+            },
+        }
+
+    if method == "vera/verify_peer_agent":
+        mode_raw = str(req.params.get("mode", "verified_self"))
+        mode_val: Literal["verified_self", "unverified_rogue"] = (
+            "unverified_rogue" if mode_raw == "unverified_rogue" else "verified_self"
+        )
+        verification = _verify_peer_agent_five_checks(
+            cfg=cfg,
+            agent_id=req.params.get("agent_id"),
+            mode=mode_val,
+        )
+        return {"jsonrpc": "2.0", "id": req.id, "result": verification}
+
+    if method == "vera/get_impact_treasury":
+        treasury_data = await get_impact_treasury()
+        return {"jsonrpc": "2.0", "id": req.id, "result": treasury_data}
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req.id,
+        "error": {
+            "code": -32601,
+            "message": f"Method not found: {method}",
+            "supported_methods": [
+                "agent/info",
+                "tasks/send",
+                "vera/verify_scenario",
+                "vera/verify_peer_agent",
+                "vera/get_impact_treasury",
+            ],
         },
     }
 

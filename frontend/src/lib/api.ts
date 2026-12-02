@@ -5,10 +5,12 @@ import type {
   ImpactSplit,
   ImpactTreasuryResponse,
   JuryCaseKind,
+  PeerVerificationResponse,
   ScenarioKind,
   ScenarioResponse,
   SettlementResponse,
   TelemetryRecentResponse,
+  X402DemoResponse,
 } from '@/types/vera';
 
 export const API_PATHS = {
@@ -20,6 +22,9 @@ export const API_PATHS = {
   agentCard: '/.well-known/agent-card.json',
   impactTreasury: '/api/impact-treasury',
   euAiActArt12: '/api/compliance/eu-ai-act-art12',
+  mcpVerifyAgent: '/api/mcp/verify-agent',
+  x402DemoPurchase: '/api/x402/demo-purchase',
+  a2a: '/a2a',
 } as const;
 
 export class ApiError extends Error {
@@ -142,4 +147,45 @@ export async function getImpactTreasury(): Promise<ImpactTreasuryResponse> {
 
 export async function getEuAiActArt12(evidenceId: string): Promise<Record<string, unknown>> {
   return (await requestJson<Record<string, unknown>>(`${API_PATHS.euAiActArt12}/${encodeURIComponent(evidenceId)}`)).data;
+}
+
+export async function postMcpVerifyAgent(
+  mode: 'verified_self' | 'unverified_rogue'
+): Promise<PeerVerificationResponse> {
+  return (
+    await requestJson<PeerVerificationResponse>(API_PATHS.mcpVerifyAgent, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    })
+  ).data;
+}
+
+export async function postX402DemoPurchase(
+  scenario: ScenarioKind,
+  buyerMode: 'verified_agent' | 'unverified_agent'
+): Promise<X402DemoResponse> {
+  const res = await fetch(buildApiUrl(API_PATHS.x402DemoPurchase), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scenario, buyer_mode: buyerMode }),
+  });
+  const data = (await res.json()) as X402DemoResponse;
+  if (!res.ok && res.status !== 403) {
+    throw new ApiError(`POST ${API_PATHS.x402DemoPurchase} failed (${res.status})`, res.status);
+  }
+  return data;
+}
+
+export async function postA2aRpc(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<Record<string, unknown>> {
+  return (
+    await requestJson<Record<string, unknown>>(API_PATHS.a2a, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: `ui-${Date.now()}`, method, params }),
+    })
+  ).data;
 }
