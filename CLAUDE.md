@@ -83,12 +83,4 @@ cd contracts/reward_pool && cargo concordium test
 
 - Los tests de API fijan `SQLITE_DB_PATH` en un directorio temporal y `API_AUTH_TOKEN=test_secret_token_only`. Importar `main` ejecuta `init_db()` y crea la SQLite en la ruta configurada (por defecto `./vera_storage.db`).
 - `.env` (no versionado) contiene credenciales reales del operador: no leerlo ni copiarlo.
-- `SECURITY-AUDIT-REPORT.md` (auditoría del 2026-12-01, run-2 sobre `bf7a058`) lista hallazgos pendientes y un plan priorizado:
-  - bloqueo del event loop por `subprocess.run` en `async def settle_scenario` **y** `async def x402_demo_purchase`;
-  - el puente no comprueba `transactionType === 'failed'` en `client.ts` (afecta a settle, Art. 12, `allocate_impact` y `x402PayCli`);
-  - `impact_treasury` es `payable` y no tiene vía de salida ni `upgrade`: el CCD asignado queda bloqueado;
-  - fallback de `API_AUTH_TOKEN` a un placeholder público;
-  - ocupación de `evidence_id` en el registro;
-  - el 502 devuelve el `stderr` del puente a clientes anónimos.
-
-  Tenlos en cuenta al tocar esas zonas.
+- `SECURITY-AUDIT-REPORT.md` y `SECURITY-FIX-PLAN.md`: los hallazgos **C1, C2, C3, N1 y N2** quedaron corregidos (con redeploy de `impact_treasury <13204, 0>` y `reward_pool <13205, 0>` / `<13206, 0>` bajo admin frío), junto con `VERA_LIVE_REQUIRE_OPERATOR_TOKEN`, digest en `Dockerfile`, headers en `frontend/vercel.json`, enlace de escenario/HMAC en x402 y rechazo de `agent_id` arbitrario en MCP. Queda pendiente ejecutar la auditoría `run-3` (TODO-8) y el endurecimiento físico del firmware ESP8266.

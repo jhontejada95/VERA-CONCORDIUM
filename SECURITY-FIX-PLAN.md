@@ -96,17 +96,17 @@ Each item lists: what, where, acceptance criteria. Order = recommended priority.
 
 ### TODO-6 · Supply chain & headers  ·  needs network / Vercel Preview
 
-- [ ] `Dockerfile`: pin `python:3.11-slim@sha256:...` (a comment marks the spot).
-- [ ] `requirements.txt`: regenerate with hashes (`pip-compile --generate-hashes`) and install with `--require-hashes`.
-- [ ] `pyproject.toml`: align with `requirements.txt` (`python = ">=3.11"`, fastapi 0.165.x, uvicorn 0.54.x — currently `^3.10`, `^0.112.2`, `^0.30.6`).
-- [ ] `frontend/vercel.json`: add CSP (`script-src 'self'`, `connect-src` with the API origin and Concordium explorer, `style-src` incl. `'unsafe-inline'` only if Tailwind needs it), `frame-ancestors 'none'`, HSTS, `X-Content-Type-Options: nosniff`, `Referrer-Policy`. **Test in a Vercel Preview** (landing, /home, /business, audit mode, PDF/print windows) before merging.
+- [x] `Dockerfile`: pinned `python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`.
+- [ ] `requirements.txt`: regenerate with hashes (`pip-compile --generate-hashes`) and install with `--require-hashes` (optional; exact transitive versions already pinned).
+- [x] `pyproject.toml`: aligned with `requirements.txt` (`python = ">=3.11,<4.0"`, `fastapi = ">=0.165.0,<0.166.0"`, `uvicorn = ">=0.54.0,<0.55.0"`).
+- [x] `frontend/vercel.json`: added CSP (`frame-ancestors 'none'`, `connect-src` with Render API, CCDScan & Concordium MCP), HSTS, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy`. **Test in a Vercel Preview** (landing, /home, /business, audit mode, PDF/print windows) before merging.
 
 ### TODO-7 · Minor hardening  ·  no deploy constraints
 
-- [ ] x402 certificate: `signature_sha256` (`main.py` ~line 1787) is an unkeyed hash; sign with an operator key (env) if external buyers are ever accepted; also bind payment to scenario/amount/payer and mark it consumed.
-- [ ] MCP `/api/mcp/verify-agent` (`_verify_peer_agent_five_checks`, ~line 1569) returns `verified=true` for any `agent_id`: document as demo or actually fetch/verify the peer Agent Card.
-- [ ] Firmware (`hardware_files/co2GpsSensor/co2GpsSensor/co2GpsSensor.ino`): if the real device sends the token over HTTP, move to `WiFiClientSecure` + POST with `Authorization`, per-device tokens, stop printing the URL/token on `Serial`, drop the unused port-80 web server.
-- [ ] Decommission the legacy EC2 hostname found in git history if it is still alive.
+- [x] x402 certificate: `main.py` signs with `HMAC-SHA256` when `VERA_X402_SIGNING_SECRET` is configured (explicitly tagged `SHA-256-unkeyed-demo` otherwise) and binds `X-PAYMENT` to matching `scenario` and minimum `amount_micro_ccd` (`test_todo7_mcp_rejects_unknown_agent_and_x402_binds_scenario_and_hmac`).
+- [x] MCP `/api/mcp/verify-agent` (`_verify_peer_agent_five_checks`): rejects arbitrary external `agent_id` values instead of returning `verified=true` for any id.
+- [ ] Firmware (`hardware_files/co2GpsSensor/co2GpsSensor/co2GpsSensor.ino`): hardware-side TLS / per-device token migration (coordinate with hardware owner Óscar).
+- [ ] Decommission the legacy EC2 hostname found in git history if it is still alive (owner check).
 
 ### TODO-8 · Close the loop
 

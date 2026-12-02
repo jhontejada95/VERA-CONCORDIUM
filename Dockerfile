@@ -1,9 +1,6 @@
 # VERA Backend + Concordium Bridge (Hugging Face Spaces / Render compatible)
-# PENDIENTE (requiere red): fijar la base por digest para builds reproducibles, p. ej.
-#   FROM python:3.11-slim@sha256:<digest>
-# obtenido con `docker buildx imagetools inspect python:3.11-slim`. Actualizar el
-# digest de forma explícita (Renovate/Dependabot) para seguir recibiendo parches.
-FROM python:3.11-slim
+# Imagen base fijada por digest multi-arch (TODO-6) para builds reproducibles.
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 # Install Node.js 22 for concordium-bridge (@concordium/web-sdk)
 RUN apt-get update && apt-get install -y --no-install-recommends \

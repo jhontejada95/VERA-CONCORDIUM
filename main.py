@@ -1683,7 +1683,32 @@ def _verify_peer_agent_five_checks(
             "checks": checks,
         }
 
-    target_id = str(agent_id or cfg.agent_id)
+    target_id = str(agent_id or cfg.agent_id).strip()
+    # TODO-7: no aprobar cualquier agent_id arbitrario en autoverificación local.
+    if target_id != str(cfg.agent_id):
+        return {
+            "verified": False,
+            "agent_id": target_id,
+            "mode": mode,
+            "passed_count": 0,
+            "total_checks": 5,
+            "decision": "REJECTED",
+            "reason": (
+                f"El verificador local solo autoverifica al agente propio (#{cfg.agent_id}); "
+                f"el agente externo '{target_id}' no pudo verificarse."
+            ),
+            "mcp_registry_url": mcp_registry_url,
+            "checks": [
+                {
+                    "id": "trusted_registry",
+                    "name": "Trusted Registry (CIS-8004)",
+                    "passed": False,
+                    "observed": f"unverified-peer:{target_id}",
+                    "expected": expected_registry,
+                    "detail": "Peer agent is outside the local self-verification scope.",
+                }
+            ],
+        }
     reg = card["registrations"][0]
     badge_params = card["capabilities"]["extensions"][0]["params"]
     observed_registry = reg["agentRegistry"]
@@ -1808,6 +1833,23 @@ def _build_certified_audit_bundle(
     )
     formatted = _evaluate_and_format_scenario(bundle=bundle, cfg=cfg)
     explorer_base = os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io").rstrip("/")
+    sig_payload = {
+        "issuer": cfg.agent_id,
+        "buyer": buyer_agent_id,
+        "scenario": scenario,
+        "tx_hash": payment_tx_hash,
+        "policy_hash": formatted["evaluation"]["policy_hash"],
+        "evidence_root": formatted["evaluation"]["evidence_root"],
+    }
+    x402_secret = os.environ.get("VERA_X402_SIGNING_SECRET", "").strip()
+    if x402_secret and x402_secret != "YOUR_X402_SIGNING_SECRET_HERE":
+        canonical_sig_bytes = json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        signature_value = hmac.new(x402_secret.encode("utf-8"), canonical_sig_bytes, hashlib.sha256).hexdigest()
+        signature_alg = "HMAC-SHA256"
+    else:
+        signature_value = sha256_hex(sig_payload)
+        signature_alg = "SHA-256-unkeyed-demo"
+
     return {
         "certificate_id": f"VERA-CERT-{scenario.upper()}-{payment_tx_hash[:10]}",
         "issued_at": datetime.now(timezone.utc).isoformat(),
@@ -1828,15 +1870,8 @@ def _build_certified_audit_bundle(
         "evidence_root": formatted["evaluation"]["evidence_root"],
         "policy_status": formatted["evaluation"]["status"],
         "metrics": formatted["evaluation"]["metrics"],
-        "signature_sha256": sha256_hex(
-            {
-                "issuer": cfg.agent_id,
-                "buyer": buyer_agent_id,
-                "tx_hash": payment_tx_hash,
-                "policy_hash": formatted["evaluation"]["policy_hash"],
-                "evidence_root": formatted["evaluation"]["evidence_root"],
-            }
-        ),
+        "signature_algorithm": signature_alg,
+        "signature_sha256": signature_value,
     }
 
 
@@ -1880,6 +1915,15 @@ async def x402_certified_audit(
         )
 
     purchase = dict(row)
+    expected_price = _env_int("VERA_X402_AUDIT_PRICE_MICRO_CCD", 100_000)
+    if purchase.get("scenario") != scenario or int(purchase.get("amount_micro_ccd") or 0) < expected_price:
+        return JSONResponse(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            content={
+                **_build_x402_payment_requirement(cfg, scenario),
+                "detail": "El pago X-PAYMENT no corresponde al escenario o importe solicitado.",
+            },
+        )
     cert = _build_certified_audit_bundle(
         cfg=cfg,
         scenario=scenario,

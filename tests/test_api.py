@@ -856,6 +856,37 @@ class TestVeraFastApi(unittest.TestCase):
             )
             self.assertEqual(res_x402_rogue.status_code, 403)
 
+    def test_todo7_mcp_rejects_unknown_agent_and_x402_binds_scenario_and_hmac(self) -> None:
+        # 1. MCP verify-agent ya no aprueba un agent_id arbitrario en autoverificación local
+        unknown = self.client.post("/api/mcp/verify-agent", json={"agent_id": "99999", "mode": "verified_self"})
+        self.assertEqual(unknown.status_code, 200)
+        self.assertFalse(unknown.json()["verified"])
+        self.assertEqual(unknown.json()["decision"], "REJECTED")
+
+        # 2. Pago x402 para `business` NO desbloquea `home_air` (402) y firma con HMAC-SHA256 si hay secreto
+        with mock.patch.dict(os.environ, {"VERA_X402_SIGNING_SECRET": "test_x402_hmac_key_01"}):
+            paid = self.client.post(
+                "/api/x402/demo-purchase",
+                json={"scenario": "business", "buyer_mode": "verified_agent"},
+            )
+            self.assertEqual(paid.status_code, 200)
+            cert = paid.json()["certificate"]
+            self.assertEqual(cert["signature_algorithm"], "HMAC-SHA256")
+            tx_hash = cert["x402_receipt"]["tx_hash"]
+
+            wrong_scenario = self.client.get(
+                "/api/x402/certified-audit/home_air",
+                headers={"X-PAYMENT": tx_hash},
+            )
+            self.assertEqual(wrong_scenario.status_code, 402)
+
+            right_scenario = self.client.get(
+                "/api/x402/certified-audit/business",
+                headers={"X-PAYMENT": tx_hash},
+            )
+            self.assertEqual(right_scenario.status_code, 200)
+            self.assertEqual(right_scenario.json()["signature_algorithm"], "HMAC-SHA256")
+
     def test_root_serves_react_spa_when_built(self) -> None:
         dist_index = main.FRONTEND_DIST_DIR / "index.html"
         res = self.client.get("/")
