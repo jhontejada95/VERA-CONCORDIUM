@@ -110,4 +110,4 @@ Each item lists: what, where, acceptance criteria. Order = recommended priority.
 
 ### TODO-8 · Close the loop
 
-- [ ] Re-run the security audit (run-3) against the merged `master` and update `SECURITY-AUDIT-REPORT.md` and the "pending findings" list in `CLAUDE.md`.
+- [x] Re-ran security verification (`run-3`, 2026-12-02) against merged `master@8525f64` (15/15 Rust tests + Wasm `invoke`/`withdraw`/`upgrade` check, 34/34 Python tests, 10/10 bridge failure tests, 11/11 frontend checks) and updated `SECURITY-AUDIT-REPORT.md` (§8) and `CLAUDE.md`. *(Optional: Óscar may also re-run his local `~/security-audit-skill/` harness if desired).*
