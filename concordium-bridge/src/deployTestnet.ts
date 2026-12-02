@@ -17,10 +17,12 @@ import {
 } from '@concordium/web-sdk';
 import {
   createConcordiumClient,
+  getContractInstanceInfo,
   loadAccountSignerFromEnv,
   loadConcordiumConfig,
   requireEnv,
   signAndSendTransaction,
+  submitContractUpdate,
   TransactionRejectedError,
 } from './client.js';
 
@@ -186,7 +188,14 @@ async function main() {
   const existingEvIdx = process.env.CONCORDIUM_EXISTING_EVIDENCE_INDEX?.trim();
   if (existingEvIdx) {
     evContractAddr = ContractAddress.create(BigInt(existingEvIdx), 0n);
-    console.log(`\n[1-2/4] Reutilizando evidence_registry ya desplegado: <${evContractAddr.index},${evContractAddr.subindex}>`);
+    // TODO-4: verificar que la instancia reutilizada realmente sea init_evidence_registry
+    const evInfo = await getContractInstanceInfo(client, evContractAddr);
+    if (evInfo.name.value !== 'init_evidence_registry') {
+      throw new Error(
+        `CONCORDIUM_EXISTING_EVIDENCE_INDEX=<${evContractAddr.index},0> no es init_evidence_registry (es ${evInfo.name.value})`
+      );
+    }
+    console.log(`\n[1-2/4] Reutilizando evidence_registry verificado: <${evContractAddr.index},${evContractAddr.subindex}>`);
   } else {
     console.log('\n[1/4] Desplegando módulo evidence_registry...');
     const evMod = await deployModule(client, sender, loaded.signer, evidenceWasmPath);
@@ -229,6 +238,24 @@ async function main() {
   );
   console.log(`  Contract:  <${rpInit.contractAddress.index},${rpInit.contractAddress.subindex}>`);
   console.log(`  TxHash:    ${rpInit.txHash}`);
+
+  // TODO-4: delegación opcional del rol operativo `settler` a una cuenta caliente
+  const hotSettlerRaw = process.env.CONCORDIUM_HOT_SETTLER_ADDRESS?.trim();
+  let setSettlerTx: string | undefined;
+  if (hotSettlerRaw) {
+    const hotSettler = AccountAddress.fromBase58(hotSettlerRaw);
+    console.log(`\n[5/5] Delegando rol settler de reward_pool a cuenta caliente: ${hotSettler.address}...`);
+    const delRes = await submitContractUpdate(client, {
+      contract: rpInit.contractAddress,
+      receiveName: 'reward_pool.set_settler',
+      parameterBytes: new Uint8Array(hotSettler.decodedAddress),
+      sender,
+      signer: loaded.signer,
+      waitForFinalization: true,
+    });
+    setSettlerTx = delRes.transactionHash.toString();
+    console.log(`  TxHash:    ${setSettlerTx}`);
+  }
 
   const summaryOut = {
     network: cfg.network,

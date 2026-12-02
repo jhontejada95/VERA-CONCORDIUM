@@ -42,6 +42,21 @@ pub struct SetCauseActiveParams {
     pub active: bool,
 }
 
+/// Parameters for admin-controlled disbursement from a whitelisted cause (TODO-2 / C3).
+#[derive(Serialize, SchemaType, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WithdrawParams {
+    pub cause_id: u8,
+    pub to: AccountAddress,
+    pub amount: Amount,
+}
+
+/// Parameters for admin-only contract upgrade (standard concordium-std pattern).
+#[derive(Serialize, SchemaType, Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeParams {
+    pub module: ModuleReference,
+    pub migrate: Option<(OwnedEntrypointName, OwnedParameter)>,
+}
+
 /// Stored metadata & balance for a whitelisted impact cause.
 #[derive(Serialize, SchemaType, Clone, Debug, PartialEq, Eq)]
 pub struct CauseInfo {
@@ -50,6 +65,7 @@ pub struct CauseInfo {
     pub active: bool,
     pub total_allocated: Amount,
     pub allocation_count: u64,
+    pub total_withdrawn: Amount,
 }
 
 /// Stored record of an idempotent impact allocation.
@@ -77,6 +93,10 @@ pub struct TreasuryInfo {
     pub sensors_total: Amount,
     pub reforestation_total: Amount,
     pub reserve_total: Amount,
+    pub total_withdrawn: Amount,
+    pub sensors_withdrawn: Amount,
+    pub reforestation_withdrawn: Amount,
+    pub reserve_withdrawn: Amount,
 }
 
 /// Contract state for `impact_treasury`.
@@ -91,6 +111,7 @@ pub struct State<S = StateApi> {
     pub allocations: StateMap<[u8; 32], AllocationRecord, S>,
     pub total_allocated: Amount,
     pub allocation_count: u64,
+    pub total_withdrawn: Amount,
 }
 
 /// Events emitted by `impact_treasury`.
@@ -120,6 +141,18 @@ pub enum Event {
         paused: bool,
         changed_by: AccountAddress,
     },
+    FundsWithdrawn {
+        cause_id: u8,
+        to: AccountAddress,
+        amount: Amount,
+        withdrawn_by: AccountAddress,
+        withdrawn_at: Timestamp,
+    },
+    AgentUpdated {
+        old_agent: AccountAddress,
+        new_agent: AccountAddress,
+        updated_by: AccountAddress,
+    },
 }
 
 /// Custom errors for `impact_treasury`.
@@ -137,6 +170,11 @@ pub enum Error {
     ExceedsSingleAllocationCap,
     ExceedsTotalBudgetCap,
     CauseNotWhitelistedOrInactive,
+    InsufficientCauseBalance,
+    InsufficientContractBalance,
+    TransferFailed,
+    CounterOverflow,
+    UpgradeFailed,
 }
 
 fn ensure_admin(ctx: &ReceiveContext, state: &State) -> Result<AccountAddress, Error> {
@@ -165,7 +203,7 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> InitResult<State
     let origin = ctx.init_origin();
 
     let mut causes = state_builder.new_map();
-    causes.insert(
+    let _ = causes.insert(
         CAUSE_COMMUNITY_SENSORS,
         CauseInfo {
             cause_id: CAUSE_COMMUNITY_SENSORS,
@@ -173,9 +211,10 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> InitResult<State
             active: true,
             total_allocated: Amount::zero(),
             allocation_count: 0,
+            total_withdrawn: Amount::zero(),
         },
     );
-    causes.insert(
+    let _ = causes.insert(
         CAUSE_VERIFIED_REFORESTATION,
         CauseInfo {
             cause_id: CAUSE_VERIFIED_REFORESTATION,
@@ -183,9 +222,10 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> InitResult<State
             active: true,
             total_allocated: Amount::zero(),
             allocation_count: 0,
+            total_withdrawn: Amount::zero(),
         },
     );
-    causes.insert(
+    let _ = causes.insert(
         CAUSE_AGENT_RESERVE,
         CauseInfo {
             cause_id: CAUSE_AGENT_RESERVE,
@@ -193,6 +233,7 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> InitResult<State
             active: true,
             total_allocated: Amount::zero(),
             allocation_count: 0,
+            total_withdrawn: Amount::zero(),
         },
     );
 
@@ -209,6 +250,7 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> InitResult<State
         allocations: state_builder.new_map(),
         total_allocated: Amount::zero(),
         allocation_count: 0,
+        total_withdrawn: Amount::zero(),
     })
 }
 
@@ -328,7 +370,7 @@ fn allocate_impact(
         }
     }
 
-    state.allocations.insert(
+    let _ = state.allocations.insert(
         params.evidence_id,
         AllocationRecord {
             evidence_id: params.evidence_id,
@@ -450,6 +492,149 @@ fn set_paused(
     Ok(())
 }
 
+/// Validate and apply a cause withdrawal before invoking external CCD transfer (CEI).
+fn validate_and_record_withdraw(
+    sender: Address,
+    contract_balance: Amount,
+    state: &mut State,
+    params: &WithdrawParams,
+) -> Result<AccountAddress, Error> {
+    let admin = match sender {
+        Address::Account(acc) if acc == state.admin => acc,
+        _ => return Err(Error::Unauthorized),
+    };
+    ensure!(params.amount > Amount::zero(), Error::ZeroAmount);
+    ensure!(
+        contract_balance >= params.amount,
+        Error::InsufficientContractBalance
+    );
+
+    {
+        let mut cause = state
+            .causes
+            .get_mut(&params.cause_id)
+            .ok_or(Error::CauseNotWhitelistedOrInactive)?;
+        let available = cause
+            .total_allocated
+            .micro_ccd()
+            .saturating_sub(cause.total_withdrawn.micro_ccd());
+        ensure!(
+            params.amount.micro_ccd() <= available,
+            Error::InsufficientCauseBalance
+        );
+        let next_cause_withdrawn = cause
+            .total_withdrawn
+            .micro_ccd()
+            .checked_add(params.amount.micro_ccd())
+            .ok_or(Error::CounterOverflow)?;
+        cause.total_withdrawn = Amount::from_micro_ccd(next_cause_withdrawn);
+    }
+
+    let next_total_withdrawn = state
+        .total_withdrawn
+        .micro_ccd()
+        .checked_add(params.amount.micro_ccd())
+        .ok_or(Error::CounterOverflow)?;
+    state.total_withdrawn = Amount::from_micro_ccd(next_total_withdrawn);
+
+    Ok(admin)
+}
+
+/// Admin-only disbursement from a whitelisted cause (TODO-2 / C3 option b).
+#[receive(
+    contract = "impact_treasury",
+    name = "withdraw",
+    parameter = "WithdrawParams",
+    mutable,
+    enable_logger,
+    error = "Error"
+)]
+fn withdraw(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
+    let params: WithdrawParams = ctx.parameter_cursor().get()?;
+    let contract_balance = host.self_balance();
+    let now = ctx.metadata().slot_time();
+
+    // Checks-effects-interactions: record withdrawal before external CCD transfer.
+    let admin = validate_and_record_withdraw(ctx.sender(), contract_balance, host.state_mut(), &params)?;
+
+    host.invoke_transfer(&params.to, params.amount)
+        .map_err(|_| Error::TransferFailed)?;
+
+    logger
+        .log(&Event::FundsWithdrawn {
+            cause_id: params.cause_id,
+            to: params.to,
+            amount: params.amount,
+            withdrawn_by: admin,
+            withdrawn_at: now,
+        })
+        .map_err(|_| Error::LogFull)?;
+
+    Ok(())
+}
+
+/// Delegate operational allocation authority to a hot agent account (admin only, TODO-4).
+#[receive(
+    contract = "impact_treasury",
+    name = "set_agent",
+    parameter = "AccountAddress",
+    mutable,
+    enable_logger,
+    error = "Error"
+)]
+fn set_agent(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
+    let admin = ensure_admin(ctx, host.state())?;
+    let new_agent: AccountAddress = ctx.parameter_cursor().get()?;
+    let old_agent = host.state().agent;
+    host.state_mut().agent = new_agent;
+
+    logger
+        .log(&Event::AgentUpdated {
+            old_agent,
+            new_agent,
+            updated_by: admin,
+        })
+        .map_err(|_| Error::LogFull)?;
+
+    Ok(())
+}
+
+/// Standard admin-only contract upgrade entrypoint.
+#[receive(
+    contract = "impact_treasury",
+    name = "upgrade",
+    parameter = "UpgradeParams",
+    mutable,
+    error = "Error"
+)]
+fn upgrade(ctx: &ReceiveContext, host: &mut Host<State>) -> Result<(), Error> {
+    let _ = ensure_admin(ctx, host.state())?;
+    let params: UpgradeParams = ctx.parameter_cursor().get()?;
+
+    host.upgrade(params.module)
+        .map_err(|_| Error::UpgradeFailed)?;
+
+    if let Some((entrypoint, param)) = params.migrate {
+        host.invoke_contract_raw(
+            &ctx.self_address(),
+            param.as_parameter(),
+            entrypoint.as_entrypoint_name(),
+            Amount::zero(),
+        )
+        .map_err(|_| Error::UpgradeFailed)?;
+    }
+
+    Ok(())
+}
+
 /// Read-only summary of the Impact Treasury state and cause balances.
 #[receive(
     contract = "impact_treasury",
@@ -458,20 +643,34 @@ fn set_paused(
 )]
 fn get_treasury_info(_ctx: &ReceiveContext, host: &Host<State>) -> ReceiveResult<TreasuryInfo> {
     let state = host.state();
-    let sensors_total = state
-        .causes
-        .get(&CAUSE_COMMUNITY_SENSORS)
+    let sensors_cause = state.causes.get(&CAUSE_COMMUNITY_SENSORS);
+    let reforestation_cause = state.causes.get(&CAUSE_VERIFIED_REFORESTATION);
+    let reserve_cause = state.causes.get(&CAUSE_AGENT_RESERVE);
+
+    let sensors_total = sensors_cause
+        .as_ref()
         .map(|c| c.total_allocated)
         .unwrap_or_else(Amount::zero);
-    let reforestation_total = state
-        .causes
-        .get(&CAUSE_VERIFIED_REFORESTATION)
+    let reforestation_total = reforestation_cause
+        .as_ref()
         .map(|c| c.total_allocated)
         .unwrap_or_else(Amount::zero);
-    let reserve_total = state
-        .causes
-        .get(&CAUSE_AGENT_RESERVE)
+    let reserve_total = reserve_cause
+        .as_ref()
         .map(|c| c.total_allocated)
+        .unwrap_or_else(Amount::zero);
+
+    let sensors_withdrawn = sensors_cause
+        .as_ref()
+        .map(|c| c.total_withdrawn)
+        .unwrap_or_else(Amount::zero);
+    let reforestation_withdrawn = reforestation_cause
+        .as_ref()
+        .map(|c| c.total_withdrawn)
+        .unwrap_or_else(Amount::zero);
+    let reserve_withdrawn = reserve_cause
+        .as_ref()
+        .map(|c| c.total_withdrawn)
         .unwrap_or_else(Amount::zero);
 
     Ok(TreasuryInfo {
@@ -485,6 +684,10 @@ fn get_treasury_info(_ctx: &ReceiveContext, host: &Host<State>) -> ReceiveResult
         sensors_total,
         reforestation_total,
         reserve_total,
+        total_withdrawn: state.total_withdrawn,
+        sensors_withdrawn,
+        reforestation_withdrawn,
+        reserve_withdrawn,
     })
 }
 
@@ -670,5 +873,99 @@ mod tests {
         let err = allocate_impact(&ctx, &mut host, Amount::from_ccd(1), &mut logger)
             .expect_err("inactive cause rejected");
         claim_eq!(err, Error::CauseNotWhitelistedOrInactive);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[concordium_test]
+    fn test_withdraw_admin_ok_non_admin_and_over_withdraw_rejected() {
+        let mut host = setup_host(10_000);
+        let ctx = ReceiveContext::default();
+        let mut logger = Logger::default();
+
+        // Allocate 1 CCD (0.5 sensors, 0.3 reforestation, 0.2 reserve)
+        let alloc = AllocateImpactParams {
+            evidence_id: [11u8; 32],
+            sensors_bps: 5_000,
+            reforestation_bps: 3_000,
+            reserve_bps: 2_000,
+        };
+        TestEnv
+            .set_receive_sender(Address::Account(ADMIN))
+            .set_slot_time(Timestamp::from_timestamp_millis(2_000))
+            .set_parameter(0, &to_bytes(&alloc));
+        allocate_impact(&ctx, &mut host, Amount::from_ccd(1), &mut logger)
+            .expect("allocation succeeds");
+
+        let withdraw_ok = WithdrawParams {
+            cause_id: CAUSE_COMMUNITY_SENSORS,
+            to: STRANGER,
+            amount: Amount::from_micro_ccd(400_000),
+        };
+
+        // Non-admin must be rejected with Unauthorized
+        let err = validate_and_record_withdraw(
+            Address::Account(STRANGER),
+            Amount::from_ccd(1),
+            host.state_mut(),
+            &withdraw_ok,
+        )
+        .expect_err("non-admin rejected");
+        claim_eq!(err, Error::Unauthorized);
+
+        // Admin withdrawing within allocated cause balance succeeds
+        let admin = validate_and_record_withdraw(
+            Address::Account(ADMIN),
+            Amount::from_ccd(1),
+            host.state_mut(),
+            &withdraw_ok,
+        )
+        .expect("admin withdraw succeeds");
+        claim_eq!(admin, ADMIN);
+
+        let info = get_treasury_info(&ctx, &host).expect("view succeeds");
+        claim_eq!(info.total_withdrawn, Amount::from_micro_ccd(400_000));
+        claim_eq!(info.sensors_withdrawn, Amount::from_micro_ccd(400_000));
+
+        // Over-withdraw (only 100_000 microCCD remaining in sensors cause) must fail
+        let over_withdraw = WithdrawParams {
+            cause_id: CAUSE_COMMUNITY_SENSORS,
+            to: STRANGER,
+            amount: Amount::from_micro_ccd(200_000),
+        };
+        let err = validate_and_record_withdraw(
+            Address::Account(ADMIN),
+            Amount::from_micro_ccd(600_000),
+            host.state_mut(),
+            &over_withdraw,
+        )
+        .expect_err("over-withdraw rejected");
+        claim_eq!(err, Error::InsufficientCauseBalance);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[concordium_test]
+    fn test_set_agent_and_upgrade_authorization() {
+        let mut host = setup_host(10_000);
+        let ctx = ReceiveContext::default();
+        let mut logger = Logger::default();
+
+        // Non-admin cannot delegate agent role
+        TestEnv
+            .set_receive_sender(Address::Account(STRANGER))
+            .set_parameter(0, &to_bytes(&STRANGER));
+        let err = set_agent(&ctx, &mut host, &mut logger).expect_err("stranger cannot set_agent");
+        claim_eq!(err, Error::Unauthorized);
+
+        // Admin can delegate agent role to hot account (STRANGER as hot agent)
+        TestEnv
+            .set_receive_sender(Address::Account(ADMIN))
+            .set_parameter(0, &to_bytes(&STRANGER));
+        set_agent(&ctx, &mut host, &mut logger).expect("admin set_agent succeeds");
+        claim_eq!(host.state().agent, STRANGER);
+
+        // Non-admin cannot pass upgrade admin check
+        TestEnv.set_receive_sender(Address::Account(STRANGER));
+        let err = ensure_admin(&ctx, host.state()).expect_err("non-admin upgrade rejected");
+        claim_eq!(err, Error::Unauthorized);
     }
 }

@@ -199,7 +199,11 @@ export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCase
           prev ? { ...prev, evaluation: result.evaluation, report: result.report, lineage: result.lineage } : prev
         );
       } catch (err) {
-        setError(errorMessage(err, 'Settlement failed'));
+        if (err instanceof Error && err.message.includes('(401)')) {
+          setError('Live settlement is protected by operator token (HTTP 401).');
+        } else {
+          setError(errorMessage(err, 'Settlement failed'));
+        }
       } finally {
         setSettling(null);
       }

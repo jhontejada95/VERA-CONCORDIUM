@@ -143,6 +143,10 @@ pub enum Error {
     InsufficientPoolBalance,
     /// Native CCD transfer failed.
     TransferFailed,
+    /// Evidence in the linked registry was not registered by admin or settler (TODO-3 / N2).
+    EvidenceCreatorMismatch,
+    /// Arithmetic overflow on cumulative counters.
+    CounterOverflow,
 }
 
 /// Initialize the Reward Pool contract. May optionally be funded on init.
@@ -187,7 +191,13 @@ fn fund(
     ensure!(!host.state().paused, Error::ContractPaused);
     ensure!(amount > Amount::zero(), Error::ZeroAmount);
 
-    host.state_mut().total_funded += amount;
+    let next_funded = host
+        .state()
+        .total_funded
+        .micro_ccd()
+        .checked_add(amount.micro_ccd())
+        .ok_or(Error::CounterOverflow)?;
+    host.state_mut().total_funded = Amount::from_micro_ccd(next_funded);
     let new_balance = host.self_balance();
 
     logger
@@ -365,12 +375,37 @@ fn validate_settlement_preconditions(
     Ok(())
 }
 
+/// Validate evidence view returned by `evidence_registry::get_evidence` (TODO-3 / N2).
+fn validate_registry_evidence(
+    view: &RegistryEvidenceView,
+    now: Timestamp,
+    state: &State,
+) -> Result<(), Error> {
+    ensure!(!view.is_revoked, Error::EvidenceRevoked);
+    ensure!(
+        view.is_calibration_valid && now < view.calibration_expires_at,
+        Error::CalibrationExpired
+    );
+    ensure!(view.is_active, Error::RegistryCheckFailed);
+    ensure!(
+        view.creator == Address::Account(state.admin)
+            || view.creator == Address::Account(state.settler),
+        Error::EvidenceCreatorMismatch
+    );
+    Ok(())
+}
+
 /// Record a validated settlement in contract state before initiating the native transfer.
 fn record_settlement(
     state: &mut State,
     params: &SettleRewardParams,
     settled_at: Timestamp,
-) {
+) -> Result<(), Error> {
+    let next_settled = state
+        .total_settled
+        .micro_ccd()
+        .checked_add(params.amount.micro_ccd())
+        .ok_or(Error::CounterOverflow)?;
     let _ = state.settlements.insert(
         params.evidence_id,
         SettlementRecord {
@@ -380,7 +415,8 @@ fn record_settlement(
             settled_at,
         },
     );
-    state.total_settled += params.amount;
+    state.total_settled = Amount::from_micro_ccd(next_settled);
+    Ok(())
 }
 
 /// Verify policy hash, calibration validity, and anti-double-spend, then settle reward to recipient.
@@ -418,16 +454,11 @@ fn settle_reward(
         let view: RegistryEvidenceView =
             response.get().map_err(|_| Error::RegistryCheckFailed)?;
 
-        ensure!(!view.is_revoked, Error::EvidenceRevoked);
-        ensure!(
-            view.is_calibration_valid && now < view.calibration_expires_at,
-            Error::CalibrationExpired
-        );
-        ensure!(view.is_active, Error::RegistryCheckFailed);
+        validate_registry_evidence(&view, now, host.state())?;
     }
 
     // Record settlement before external transfer (checks-effects-interactions).
-    record_settlement(host.state_mut(), &params, now);
+    record_settlement(host.state_mut(), &params, now)?;
 
     host.invoke_transfer(&params.recipient, params.amount)
         .map_err(|_| Error::TransferFailed)?;
@@ -566,7 +597,7 @@ mod tests {
             &params,
         );
         claim!(res.is_ok(), "settlement preconditions should pass");
-        record_settlement(host.state_mut(), &params, now);
+        record_settlement(host.state_mut(), &params, now).expect("record_settlement succeeds");
 
         claim_eq!(host.state().total_settled, Amount::from_ccd(3));
         claim!(host.state().settlements.get(&evidence_id).is_some());
@@ -594,7 +625,7 @@ mod tests {
             &params,
         )
         .is_ok());
-        record_settlement(host.state_mut(), &params, now);
+        record_settlement(host.state_mut(), &params, now).expect("record_settlement succeeds");
 
         // Replay with identical evidence_id must fail even via full entrypoint
         TestEnv
@@ -686,5 +717,52 @@ mod tests {
             &valid_params,
         )
         .is_ok());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[concordium_test]
+    fn test_registry_evidence_creator_must_be_admin_or_settler() {
+        let mut host = setup_funded_host(20);
+        let ctx = ReceiveContext::default();
+        // Delegate settler to RECIPIENT (distinct from ADMIN and FUNDER)
+        TestEnv
+            .set_receive_sender(Address::Account(ADMIN))
+            .set_parameter(0, &to_bytes(&RECIPIENT));
+        set_settler(&ctx, &mut host).expect("set_settler succeeds");
+
+        let now = Timestamp::from_timestamp_millis(5_000);
+        let base_view = RegistryEvidenceView {
+            evidence_id: [30u8; 32],
+            evidence_root: [31u8; 32],
+            source_type: SourceType::Physical,
+            creator: Address::Account(FUNDER),
+            registered_at: Timestamp::from_timestamp_millis(1_000),
+            calibration_expires_at: Timestamp::from_timestamp_millis(20_000),
+            metadata_uri: String::from("https://vera.example/card"),
+            status: EvidenceStatus::Active,
+            is_active: true,
+            is_revoked: false,
+            is_calibration_valid: true,
+        };
+
+        // Third-party creator (FUNDER) must be rejected with EvidenceCreatorMismatch
+        claim_eq!(
+            validate_registry_evidence(&base_view, now, host.state()),
+            Err(Error::EvidenceCreatorMismatch)
+        );
+
+        // Settler creator succeeds
+        let settler_view = RegistryEvidenceView {
+            creator: Address::Account(RECIPIENT),
+            ..base_view.clone()
+        };
+        claim!(validate_registry_evidence(&settler_view, now, host.state()).is_ok());
+
+        // Admin creator succeeds
+        let admin_view = RegistryEvidenceView {
+            creator: Address::Account(ADMIN),
+            ..base_view
+        };
+        claim!(validate_registry_evidence(&admin_view, now, host.state()).is_ok());
     }
 }
