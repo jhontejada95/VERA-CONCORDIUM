@@ -7,6 +7,7 @@ import { AlertCircle, ArrowLeft, ScanSearch } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useState } from 'react';
 import { AgentCardDialog } from '@/components/shared/AgentCardDialog';
+import { AgentCommercePanel } from '@/components/shared/AgentCommercePanel';
 import { Dialog } from '@/components/shared/Dialog';
 import { ImpactVaultPanel } from '@/components/shared/ImpactVaultPanel';
 import { Markdown } from '@/components/shared/Markdown';
@@ -123,6 +124,8 @@ export function BusinessAppPage() {
               />
 
               <ZoneAnalytics copy={c.zones} data={sc.data} executive={c.exec} />
+
+              <AgentCommercePanel theme="business" scenario="business" />
             </motion.div>
           ) : (
             <motion.div key="audit" {...fade} className="space-y-5">
@@ -177,6 +180,8 @@ export function BusinessAppPage() {
               <RuleMatrix copy={c.rules} checks={sc.data?.evaluation.checks ?? []} />
 
               <ReportStudio copy={c.report} data={sc.data} status={status} />
+
+              <AgentCommercePanel theme="business" scenario="business" />
             </motion.div>
           )}
         </AnimatePresence>

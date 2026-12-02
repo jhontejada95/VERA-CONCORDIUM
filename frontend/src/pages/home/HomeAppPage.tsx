@@ -6,6 +6,7 @@ import { AlertCircle, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck, ScanSearc
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useState } from 'react';
 import { AgentCardDialog } from '@/components/shared/AgentCardDialog';
+import { AgentCommercePanel } from '@/components/shared/AgentCommercePanel';
 import { Dialog } from '@/components/shared/Dialog';
 import { ImpactVaultPanel } from '@/components/shared/ImpactVaultPanel';
 import { Markdown } from '@/components/shared/Markdown';
@@ -246,6 +247,8 @@ export function HomeAppPage() {
                   <AdvisorPanel copy={c.advisor} data={sc.data} status={status} onReadReport={() => setReportOpen(true)} />
                 </div>
               </div>
+
+              <AgentCommercePanel theme="home" scenario="home_air" />
             </motion.div>
           )}
         </AnimatePresence>

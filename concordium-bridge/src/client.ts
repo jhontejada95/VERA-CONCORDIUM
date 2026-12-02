@@ -19,6 +19,7 @@ import {
   ReceiveName,
   RegisterDataPayload,
   SequenceNumber,
+  SimpleTransferWithMemoPayload,
   TransactionExpiry,
   TransactionHash,
   UpdateContractPayload,
@@ -446,6 +447,61 @@ export async function submitRegisterData(
 
   const tx: AccountTransaction = {
     type: AccountTransactionType.RegisterData,
+    header: {
+      sender: senderAddress,
+      nonce,
+      expiry: TransactionExpiry.futureMinutes(params.expiryMinutes ?? 5),
+    },
+    payload,
+  };
+
+  return signAndSendTransaction(
+    client,
+    tx,
+    loaded.signer,
+    params.waitForFinalization ?? true
+  );
+}
+
+export interface SubmitTransferWithMemoParams {
+  toAddress: AccountAddress.Type;
+  amountMicroCcd: bigint;
+  memoText: string;
+  expiryMinutes?: number;
+  sender?: AccountAddress.Type;
+  signer?: AccountSigner;
+  waitForFinalization?: boolean;
+}
+
+/**
+ * Executes a native Concordium TransferWithMemo transaction for auditable x402
+ * agent-to-agent micropayments (Workshop 3: Auditable Purchase Log).
+ */
+export async function submitTransferWithMemo(
+  client: ConcordiumGRPCNodeClient,
+  params: SubmitTransferWithMemoParams
+): Promise<SubmittedTransactionResult> {
+  const loaded = params.signer
+    ? { signer: params.signer, address: params.sender }
+    : loadAccountSignerFromEnv();
+  const senderAddress =
+    params.sender ??
+    loaded.address ??
+    AccountAddress.fromBase58(requireEnv('CONCORDIUM_AGENT_ACCOUNT_ADDRESS'));
+
+  const { nonce } = await client.getNextAccountNonce(senderAddress);
+  const memoUtf8 = Buffer.from(params.memoText, 'utf8').subarray(0, 250);
+  const copy = new Uint8Array(memoUtf8.byteLength);
+  copy.set(memoUtf8);
+
+  const payload: SimpleTransferWithMemoPayload = {
+    amount: CcdAmount.fromMicroCcd(params.amountMicroCcd),
+    toAddress: params.toAddress,
+    memo: new DataBlob(copy.buffer),
+  };
+
+  const tx: AccountTransaction = {
+    type: AccountTransactionType.TransferWithMemo,
     header: {
       sender: senderAddress,
       nonce,
