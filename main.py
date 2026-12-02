@@ -6,22 +6,28 @@ verificación ambiental en Concordium Testnet.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
+import logging
 import os
+import re
 import sqlite3
 import subprocess
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypeVar
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, status
+from fastapi import Body, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from vera_core.agent import VeraAgent
 from vera_core.attestations import AttestationLevel, sha256_hex
@@ -38,6 +44,32 @@ IMG_DIR = BASE_DIR / "img"
 BRIDGE_SETTLE_CLI = BASE_DIR / "concordium-bridge" / "dist" / "settleCli.js"
 BRIDGE_X402_PAY_CLI = BASE_DIR / "concordium-bridge" / "dist" / "x402PayCli.js"
 
+logger = logging.getLogger("vera.api")
+
+# Placeholder público de `.env.example`. Ver hallazgo N1 en SECURITY-AUDIT-REPORT.md.
+_API_AUTH_TOKEN_PLACEHOLDER = "your_secure_random_api_token_here"
+
+# Formatos aceptados para `idempotency_key` / `evidence_id` (hallazgo C2 y §5).
+_HEX32_KEY_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
+_TEXT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_TX_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_CRON_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Prefijo reservado para las claves del cron diario (`vera-daily-{home|business}-{fecha}`).
+_RESERVED_CRON_KEY_PREFIX = "vera-daily-"
+_CRON_KEY_KINDS = ("home", "business")
+
+# Variantes existentes en `vera_core/scenarios.py` (lista blanca para /api/settle).
+_HOME_AIR_VARIANTS = frozenset(
+    {"valid", "expired_calibration", "incomplete", "tampered", "unmitigated_anomaly"}
+)
+_BUSINESS_VARIANTS = frozenset({"eligible", "blocked", "incomplete", "tampered"})
+
+# Estados de los pasos opcionales del puente (RegisterData Art. 12 y allocate_impact).
+_OPTIONAL_STEP_STATUSES = frozenset({"success", "failed", "skipped"})
+
+_T = TypeVar("_T")
+
 
 def _has_agent_credentials() -> bool:
     """Verifica si existen credenciales configuradas para firmar transacciones en Testnet."""
@@ -50,6 +82,51 @@ def _has_agent_credentials() -> bool:
 def _is_live_settlement_enabled() -> bool:
     """Activa liquidación on-chain real solo cuando hay credenciales y CONCORDIUM_LIVE_SETTLEMENT=true."""
     return _env_bool("CONCORDIUM_LIVE_SETTLEMENT", False) and _has_agent_credentials()
+
+
+def _bridge_failure(kind: str, log_detail: str) -> HTTPException:
+    """Registra el detalle del fallo del puente y devuelve un 502 genérico con `error_id`.
+
+    El stderr y el `error` del puente pueden contener rutas, stacks de Node o
+    fragmentos de configuración: solo se registran en el servidor.
+    """
+    error_id = str(uuid.uuid4())
+    logger.error(
+        "Fallo del puente Concordium (%s) error_id=%s detalle=%s",
+        kind,
+        error_id,
+        (log_detail or "")[:4000],
+    )
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail={
+            "message": f"Fallo en {kind} on-chain Concordium. Consulta los logs del servidor con el error_id.",
+            "error_id": error_id,
+        },
+    )
+
+
+def _normalize_tx_hash(value: Any) -> Optional[str]:
+    """Devuelve el hash de transacción en hex minúscula de 64 caracteres o None si no es válido."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip().lower()
+    if candidate.startswith("0x"):
+        candidate = candidate[2:]
+    return candidate if _TX_HASH_RE.fullmatch(candidate) else None
+
+
+def _optional_step_status(raw_status: Any, tx_hash: Optional[str]) -> str:
+    """Normaliza el estado de un paso opcional del puente.
+
+    Si falta el campo (puente antiguo) se trata como `skipped`. Un `success` sin
+    hash válido se degrada a `failed` para no persistir un anclaje inexistente.
+    """
+    if raw_status not in _OPTIONAL_STEP_STATUSES:
+        return "skipped"
+    if raw_status == "success" and not tx_hash:
+        return "failed"
+    return str(raw_status)
 
 
 def _submit_onchain_settlement(
@@ -124,18 +201,49 @@ def _submit_onchain_settlement(
     except json.JSONDecodeError:
         parsed = {}
 
-    if proc.returncode != 0 or not parsed.get("ok") or not parsed.get("tx_hash"):
-        err_msg = parsed.get("error") or (proc.stderr or "").strip() or "Error ejecutando concordium-bridge"
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Fallo en liquidación on-chain Concordium: {err_msg}",
+    if not isinstance(parsed, dict):
+        parsed = {}
+    tx_hash = _normalize_tx_hash(parsed.get("tx_hash"))
+    if proc.returncode != 0 or parsed.get("ok") is not True or not tx_hash:
+        raise _bridge_failure(
+            "liquidación",
+            json.dumps(
+                {
+                    "returncode": proc.returncode,
+                    "bridge_error": parsed.get("error"),
+                    "failed_step": parsed.get("failed_step"),
+                    "failed_tx_hash": parsed.get("failed_tx_hash"),
+                    "evidence_tx_hash": parsed.get("evidence_tx_hash"),
+                    "stderr": (proc.stderr or "").strip()[-2000:],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    art12_tx_hash = _normalize_tx_hash(parsed.get("art12_register_data_tx_hash"))
+    impact_tx_hash = _normalize_tx_hash(parsed.get("impact_tx_hash"))
+    art12_status = _optional_step_status(parsed.get("art12_status"), art12_tx_hash)
+    impact_status = _optional_step_status(parsed.get("impact_status"), impact_tx_hash)
+    if art12_status == "failed":
+        logger.warning(
+            "RegisterData (Art. 12) falló tras liquidar evidence_id=%s: %s",
+            evidence_id,
+            parsed.get("art12_error"),
+        )
+    if impact_status == "failed":
+        logger.warning(
+            "allocate_impact falló tras liquidar evidence_id=%s: %s",
+            evidence_id,
+            parsed.get("impact_error"),
         )
 
     return {
-        "tx_hash": str(parsed["tx_hash"]),
-        "evidence_tx_hash": parsed.get("evidence_tx_hash"),
-        "art12_register_data_tx_hash": parsed.get("art12_register_data_tx_hash"),
-        "impact_tx_hash": parsed.get("impact_tx_hash"),
+        "tx_hash": tx_hash,
+        "evidence_tx_hash": _normalize_tx_hash(parsed.get("evidence_tx_hash")),
+        "art12_status": art12_status,
+        "art12_register_data_tx_hash": art12_tx_hash if art12_status == "success" else None,
+        "impact_status": impact_status,
+        "impact_tx_hash": impact_tx_hash if impact_status == "success" else None,
     }
 
 
@@ -180,13 +288,212 @@ def _submit_onchain_x402_payment(
     except json.JSONDecodeError:
         parsed = {}
 
-    if proc.returncode != 0 or not parsed.get("ok") or not parsed.get("tx_hash"):
-        err_msg = parsed.get("error") or (proc.stderr or "").strip() or "Error ejecutando x402PayCli"
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Fallo en pago x402 Concordium: {err_msg}",
+    if not isinstance(parsed, dict):
+        parsed = {}
+    tx_hash = _normalize_tx_hash(parsed.get("tx_hash"))
+    if proc.returncode != 0 or parsed.get("ok") is not True or not tx_hash:
+        raise _bridge_failure(
+            "pago x402",
+            json.dumps(
+                {
+                    "returncode": proc.returncode,
+                    "bridge_error": parsed.get("error"),
+                    "failed_tx_hash": parsed.get("failed_tx_hash"),
+                    "stderr": (proc.stderr or "").strip()[-2000:],
+                },
+                ensure_ascii=False,
+            ),
         )
-    return parsed
+    return {**parsed, "tx_hash": tx_hash}
+
+
+# ---------------------------------------------------------------------------
+# Ejecución del puente fuera del event loop (hallazgo C1)
+# ---------------------------------------------------------------------------
+
+_BRIDGE_SEMAPHORE_STATE: Dict[str, Any] = {}
+
+
+def _get_bridge_semaphore() -> asyncio.Semaphore:
+    """Devuelve el semáforo compartido del puente para el event loop actual.
+
+    Se recrea si cambia el event loop (los tests crean uno por cliente) o el
+    límite `CONCORDIUM_MAX_CONCURRENT_BRIDGE_CALLS`.
+    """
+    limit = max(1, _env_int("CONCORDIUM_MAX_CONCURRENT_BRIDGE_CALLS", 1))
+    loop = asyncio.get_running_loop()
+    state = _BRIDGE_SEMAPHORE_STATE
+    if state.get("loop") is not loop or state.get("limit") != limit:
+        state.clear()
+        state.update(loop=loop, limit=limit, semaphore=asyncio.Semaphore(limit))
+    return state["semaphore"]
+
+
+def _bridge_busy_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="El puente Concordium está ocupado con otra transacción. Reintenta en unos segundos.",
+        headers={"Retry-After": "5"},
+    )
+
+
+async def _run_bridge(
+    fn: Callable[..., _T],
+    *,
+    bridge_wait_seconds: Optional[float] = None,
+    **kwargs: Any,
+) -> _T:
+    """Ejecuta `fn` (llamada bloqueante al puente Node) en el threadpool.
+
+    - Limita la concurrencia con un `asyncio.Semaphore` compartido.
+    - Sin `bridge_wait_seconds` (peticiones públicas): si el semáforo está
+      ocupado responde 429 inmediatamente.
+    - Con `bridge_wait_seconds` (cron interno): espera hasta ese tiempo antes
+      de devolver 429.
+    """
+    semaphore = _get_bridge_semaphore()
+    if bridge_wait_seconds is None:
+        if semaphore.locked():
+            raise _bridge_busy_error()
+        await semaphore.acquire()
+    else:
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=max(0.0, bridge_wait_seconds))
+        except asyncio.TimeoutError as exc:
+            raise _bridge_busy_error() from exc
+    try:
+        return await run_in_threadpool(fn, **kwargs)
+    finally:
+        semaphore.release()
+
+
+def _token_matches(provided: Optional[str], expected: str) -> bool:
+    """Compara tokens en tiempo constante (`hmac.compare_digest`)."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _get_expected_api_token() -> str:
+    """Token esperado para telemetría y cron.
+
+    TODO(N1, SECURITY-AUDIT-REPORT.md): fallar cerrado si `API_AUTH_TOKEN` no
+    existe o es igual al placeholder público. Hoy se mantiene el fallback para
+    no cambiar la configuración de producción sin verificarla antes.
+    """
+    return os.environ.get("API_AUTH_TOKEN", _API_AUTH_TOKEN_PLACEHOLDER)
+
+
+def _normalize_idempotency_key(raw_key: Optional[str]) -> Optional[str]:
+    """Normaliza `idempotency_key` al id canónico que usa el puente.
+
+    - Hex de 32 bytes (`^(0x)?[0-9a-fA-F]{64}$`) → minúsculas y sin `0x`, para que
+      `AAAA…`, `aaaa…` y `0xaaaa…` sean el mismo `evidence_id` (alias de C2).
+    - Cualquier otro valor debe cumplir `^[A-Za-z0-9_.:-]{1,128}$` (se incrusta en
+      `metadata_uri`, que va on-chain); si no, 422.
+    - Cadena vacía o None → None (se usa el id determinista del escenario).
+    """
+    if raw_key is None or raw_key == "":
+        return None
+    if _HEX32_KEY_RE.fullmatch(raw_key):
+        return raw_key[2:].lower() if raw_key[:2].lower() == "0x" else raw_key.lower()
+    if _TEXT_KEY_RE.fullmatch(raw_key):
+        return raw_key
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            "idempotency_key inválida: usa un hex de 64 caracteres o "
+            "1-128 caracteres de [A-Za-z0-9_.:-]"
+        ),
+    )
+
+
+def _onchain_evidence_aliases(evidence_id: str) -> List[str]:
+    """Ids locales que el puente convierte en el mismo `evidence_id` de 32 bytes.
+
+    `toFixed32Bytes` (settleCli.ts) usa sha256(texto) para claves no hexadecimales,
+    así que una clave de texto y su sha256 en hex colisionan on-chain.
+    """
+    aliases = [evidence_id]
+    if not _HEX32_KEY_RE.fullmatch(evidence_id):
+        aliases.append(hashlib.sha256(evidence_id.encode("utf-8")).hexdigest())
+    return aliases
+
+
+def _cron_max_backfill_days() -> int:
+    return max(0, _env_int("VERA_CRON_MAX_BACKFILL_DAYS", 7))
+
+
+def _is_reserved_idempotency_key(normalized_key: str) -> bool:
+    """True si la clave usa el prefijo del cron o es el sha256 de una clave del cron reciente."""
+    if normalized_key.lower().startswith(_RESERVED_CRON_KEY_PREFIX):
+        return True
+    if _HEX32_KEY_RE.fullmatch(normalized_key):
+        today = datetime.now(timezone.utc).date()
+        for offset in range(-_cron_max_backfill_days() - 1, 3):
+            day_str = (today + timedelta(days=offset)).isoformat()
+            for kind in _CRON_KEY_KINDS:
+                cron_key = f"{_RESERVED_CRON_KEY_PREFIX}{kind}-{day_str}"
+                if hashlib.sha256(cron_key.encode("utf-8")).hexdigest() == normalized_key:
+                    return True
+    return False
+
+
+def _validate_cron_date(raw_date: Optional[str], today: date) -> str:
+    """Valida `date` del cron: YYYY-MM-DD estricto, ≤ 1 día en el futuro y ≤ backfill en el pasado."""
+    if raw_date is None or not raw_date.strip():
+        return today.isoformat()
+    candidate = raw_date.strip()
+    if not _CRON_DATE_RE.fullmatch(candidate):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date debe tener el formato YYYY-MM-DD",
+        )
+    try:
+        parsed = date.fromisoformat(candidate)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date no es una fecha válida",
+        ) from exc
+    max_backfill = _cron_max_backfill_days()
+    if parsed > today + timedelta(days=1):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date no puede estar más de 1 día en el futuro",
+        )
+    if parsed < today - timedelta(days=max_backfill):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"date no puede estar más de {max_backfill} días en el pasado",
+        )
+    return parsed.isoformat()
+
+
+def _validate_settle_variant(scenario: str, variant: str) -> None:
+    """Lista blanca de variantes según los escenarios existentes."""
+    allowed = _HOME_AIR_VARIANTS if scenario == "home_air" else _BUSINESS_VARIANTS
+    if variant not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"variant no válida para {scenario}: usa una de {sorted(allowed)}",
+        )
+
+
+def _telemetry_public_decimals() -> int:
+    return max(0, min(7, _env_int("VERA_TELEMETRY_PUBLIC_DECIMALS", 4)))
+
+
+def _api_docs_enabled() -> bool:
+    """/docs, /redoc y /openapi.json.
+
+    Siempre activos con `APP_ENV=development`. Fuera de desarrollo dependen de
+    `VERA_ENABLE_API_DOCS` (por defecto true, porque la landing enlaza `/docs`
+    públicamente; ponerla a false los desactiva en producción).
+    """
+    if os.environ.get("APP_ENV", "").strip().lower() == "development":
+        return True
+    return _env_bool("VERA_ENABLE_API_DOCS", True)
 
 
 def _get_sqlite_path() -> str:
@@ -342,13 +649,33 @@ def _seed_telemetry_if_empty(db_path: Optional[str] = None) -> None:
 
 
 def _is_evidence_settled_in_db(evidence_id: str, db_path: Optional[str] = None) -> bool:
-    """Verifica si un `evidence_id` ya fue liquidado en la tabla `settlements`."""
+    """Verifica si un `evidence_id` (o un alias on-chain suyo) ya fue liquidado en `settlements`."""
     init_db(db_path)
+    aliases = _onchain_evidence_aliases(evidence_id)
+    placeholders = ",".join("?" for _ in aliases)
     conn = sqlite3.connect(db_path or _get_sqlite_path())
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM settlements WHERE evidence_id = ? LIMIT 1", (evidence_id,))
-        return cursor.fetchone() is not None
+        cursor.execute(
+            f"SELECT 1 FROM settlements WHERE evidence_id IN ({placeholders}) LIMIT 1",
+            tuple(aliases),
+        )
+        if cursor.fetchone() is not None:
+            return True
+        if _HEX32_KEY_RE.fullmatch(evidence_id):
+            # Alias inverso: una clave de texto ya liquidada cuyo sha256 es este hex.
+            conn.create_function(
+                "vera_sha256_hex",
+                1,
+                lambda value: hashlib.sha256(str(value).encode("utf-8")).hexdigest(),
+                deterministic=True,
+            )
+            cursor.execute(
+                "SELECT 1 FROM settlements WHERE vera_sha256_hex(evidence_id) = ? LIMIT 1",
+                (evidence_id,),
+            )
+            return cursor.fetchone() is not None
+        return False
     finally:
         conn.close()
 
@@ -672,16 +999,24 @@ class SettleRequest(BaseModel):
     impact_split: Optional[ImpactSplitRequest] = None
 
 
+_API_DOCS_ENABLED = _api_docs_enabled()
+
 app = FastAPI(
     title="VERA Core & Concordium Agent API",
     description="Verified Environmental Responsibility Agent para Concordium Trusted Agents Hackathon",
     version="1.0.0",
+    docs_url="/docs" if _API_DOCS_ENABLED else None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
+# Sin cookies ni auth basada en credenciales del navegador: allow_credentials=False.
+# Así nunca se combina `Access-Control-Allow-Origin: *` (agent-card) con
+# `Access-Control-Allow-Credentials: true`.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_get_cors_origins(),
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -813,7 +1148,29 @@ async def scenario_business(
 
 @app.post("/api/settle")
 async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
-    """Evalúa el escenario y liquida de forma idempotente en Reward Pool (con anti-replay)."""
+    """Evalúa el escenario y liquida de forma idempotente en Reward Pool (con anti-replay).
+
+    Handler HTTP público: el prefijo `vera-daily-` queda reservado para el cron.
+    """
+    normalized_key = _normalize_idempotency_key(payload.idempotency_key)
+    if normalized_key is not None and _is_reserved_idempotency_key(normalized_key):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"idempotency_key reservada: el prefijo '{_RESERVED_CRON_KEY_PREFIX}' es exclusivo del cron diario",
+        )
+    return await _settle_scenario_internal(payload)
+
+
+async def _settle_scenario_internal(
+    payload: SettleRequest,
+    *,
+    bridge_wait_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Lógica de liquidación compartida por `/api/settle` y el cron diario.
+
+    `bridge_wait_seconds` solo lo usa el cron: espera al semáforo del puente en
+    vez de responder 429 de inmediato.
+    """
     cfg = VeraConfig.from_env()
 
     if payload.scenario == "home_air":
@@ -823,6 +1180,7 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             tampered=payload.tampered,
             incomplete=payload.incomplete,
         )
+        _validate_settle_variant(payload.scenario, resolved_variant)
         bundle = get_home_air_scenario(
             expired_calibration=payload.expired or resolved_variant == "expired_calibration",
             variant=resolved_variant,
@@ -836,10 +1194,11 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             incomplete=payload.incomplete,
             blocked=payload.blocked,
         )
+        _validate_settle_variant(payload.scenario, resolved_variant)
         bundle = get_business_scenario(variant=resolved_variant, config=cfg)
         reward_amount = cfg.business_reward_amount_micro_ccd
 
-    evidence_id = payload.idempotency_key or (
+    evidence_id = _normalize_idempotency_key(payload.idempotency_key) or (
         f"{bundle.scenario_type}-{bundle.variant}-{bundle.expected_evidence_root[:12]}"
     )
     already_in_db = _is_evidence_settled_in_db(evidence_id)
@@ -895,6 +1254,8 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
     art12_register_data_tx_hash: Optional[str] = None
     impact_tx_hash: Optional[str] = None
     impact_allocation_record: Optional[Dict[str, Any]] = None
+    art12_status: Optional[str] = None
+    impact_status: Optional[str] = None
     settlement_mode = "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated"
     settled = False
     if pre_result.payout_eligible:
@@ -912,7 +1273,9 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             )
             impact_treasury_idx = _env_int("CONCORDIUM_IMPACT_TREASURY_INDEX", 0)
             impact_treasury_sub = _env_int("CONCORDIUM_IMPACT_TREASURY_SUBINDEX", 0)
-            onchain_res = _submit_onchain_settlement(
+            onchain_res = await _run_bridge(
+                _submit_onchain_settlement,
+                bridge_wait_seconds=bridge_wait_seconds,
                 evidence_id=evidence_id,
                 evidence_root=pre_result.evidence_root,
                 policy_hash=pre_result.policy_hash,
@@ -930,8 +1293,20 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             )
             tx_hash = onchain_res["tx_hash"]
             evidence_tx_hash = onchain_res["evidence_tx_hash"]
-            art12_register_data_tx_hash = onchain_res["art12_register_data_tx_hash"]
-            impact_tx_hash = onchain_res["impact_tx_hash"]
+            # C2: solo se registran los anclajes opcionales que el puente confirmó.
+            art12_status = onchain_res.get("art12_status") or "skipped"
+            impact_status = onchain_res.get("impact_status") or "skipped"
+            art12_register_data_tx_hash = (
+                onchain_res.get("art12_register_data_tx_hash") if art12_status == "success" else None
+            )
+            impact_tx_hash = (
+                onchain_res.get("impact_tx_hash")
+                if impact_status == "success" and impact_treasury_idx > 0
+                else None
+            )
+            # La fila se guarda siempre: alimenta el dossier Art. 12 de una liquidación real.
+            # Sin impact_tx_hash confirmado no cuenta como reparto en /api/impact-treasury.
+            persist_impact = True
         else:
             tx_hash = sha256_hex(
                 {
@@ -944,6 +1319,10 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             )
             art12_register_data_tx_hash = sha256_hex({"art12_register_data": art12_log_hash})
             impact_tx_hash = sha256_hex({"impact_allocation": evidence_id, "split": impact_split_dict})
+            # Modo simulado: se mantiene el comportamiento previo (reparto contable simulado).
+            art12_status = "simulated"
+            impact_status = "simulated"
+            persist_impact = True
         _save_settlement_in_db(
             evidence_id=evidence_id,
             settlement_status="SETTLED",
@@ -952,20 +1331,21 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             amount_micro_ccd=reward_amount,
             tx_hash=tx_hash,
         )
-        impact_allocation_record = _save_impact_allocation_in_db(
-            evidence_id=evidence_id,
-            scenario=payload.scenario,
-            total_micro_ccd=reward_amount,
-            sensors_bps=split_req.sensors_bps,
-            reforestation_bps=split_req.reforestation_bps,
-            reserve_bps=split_req.reserve_bps,
-            impact_tx_hash=impact_tx_hash,
-            art12_log_hash=art12_log_hash,
-            art12_register_data_tx_hash=art12_register_data_tx_hash,
-            reward_tx_hash=tx_hash,
-            evidence_tx_hash=evidence_tx_hash,
-            policy_hash=pre_result.policy_hash,
-        )
+        if persist_impact:
+            impact_allocation_record = _save_impact_allocation_in_db(
+                evidence_id=evidence_id,
+                scenario=payload.scenario,
+                total_micro_ccd=reward_amount,
+                sensors_bps=split_req.sensors_bps,
+                reforestation_bps=split_req.reforestation_bps,
+                reserve_bps=split_req.reserve_bps,
+                impact_tx_hash=impact_tx_hash,
+                art12_log_hash=art12_log_hash,
+                art12_register_data_tx_hash=art12_register_data_tx_hash,
+                reward_tx_hash=tx_hash,
+                evidence_tx_hash=evidence_tx_hash,
+                policy_hash=pre_result.policy_hash,
+            )
         settled = True
 
     formatted = _evaluate_and_format_scenario(
@@ -993,7 +1373,9 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             {
                 "tx_hash": tx_hash,
                 "evidence_tx_hash": evidence_tx_hash,
+                "art12_status": art12_status,
                 "art12_register_data_tx_hash": art12_register_data_tx_hash,
+                "impact_status": impact_status,
                 "impact_tx_hash": impact_tx_hash,
                 "impact_allocation": impact_allocation_record,
                 "amount_micro_ccd": reward_amount,
@@ -1028,6 +1410,7 @@ async def get_impact_treasury() -> Dict[str, Any]:
                 COALESCE(SUM(reforestation_micro_ccd), 0) AS reforestation_micro_ccd,
                 COALESCE(SUM(reserve_micro_ccd), 0) AS reserve_micro_ccd
             FROM impact_allocations
+            WHERE impact_tx_hash IS NOT NULL
             """
         )
         agg = dict(cursor.fetchone())
@@ -1427,7 +1810,12 @@ async def x402_certified_audit(
             headers={"X-Payment-Protocol": "x402-concordium-v1"},
         )
 
-    tx_hash = x_payment.strip()
+    tx_hash = _normalize_tx_hash(x_payment)
+    if not tx_hash:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "X-PAYMENT debe ser un hash de transacción hex de 64 caracteres"},
+        )
     init_db()
     conn = sqlite3.connect(_get_sqlite_path())
     conn.row_factory = sqlite3.Row
@@ -1497,7 +1885,8 @@ async def x402_demo_purchase(payload: Optional[X402DemoPurchaseRequest] = None) 
     # Paso 3 (Pago On-Chain con Memo Auditable en Concordium Testnet)
     mode = "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated"
     if mode == "testnet_live":
-        pay_res = _submit_onchain_x402_payment(
+        pay_res = await _run_bridge(
+            _submit_onchain_x402_payment,
             to_address=cfg.concordium_agent_account,
             amount_micro_ccd=price_micro_ccd,
             memo=memo,
@@ -1510,14 +1899,29 @@ async def x402_demo_purchase(payload: Optional[X402DemoPurchaseRequest] = None) 
     conn = sqlite3.connect(_get_sqlite_path())
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO x402_purchases (tx_hash, scenario, buyer_agent_id, amount_micro_ccd, memo, mode, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (tx_hash, req.scenario, str(cfg.agent_id), price_micro_ccd, memo, mode, ts),
-        )
-        conn.commit()
+        try:
+            # INSERT (no OR REPLACE): una compra registrada nunca se sobrescribe.
+            cursor.execute(
+                """
+                INSERT INTO x402_purchases (tx_hash, scenario, buyer_agent_id, amount_micro_ccd, memo, mode, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tx_hash, req.scenario, str(cfg.agent_id), price_micro_ccd, memo, mode, ts),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            # En modo simulado el hash es determinista por segundo: una repetición
+            # idéntica es idempotente. Cualquier otra colisión se rechaza.
+            cursor.execute(
+                "SELECT scenario, memo, mode FROM x402_purchases WHERE tx_hash = ? LIMIT 1",
+                (tx_hash,),
+            )
+            existing = cursor.fetchone()
+            if not existing or tuple(existing) != (req.scenario, memo, mode):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="El hash de pago x402 ya está registrado para otra compra",
+                )
     finally:
         conn.close()
 
@@ -1656,29 +2060,60 @@ async def a2a_jsonrpc(req: A2ARequest) -> Dict[str, Any]:
     }
 
 
+class TelemetryPayload(BaseModel):
+    """Payload de telemetría IoT (ESP8266/ESP32) con longitudes y rangos acotados."""
+
+    # `coerce_numbers_to_str` mantiene la tolerancia previa (str(...)) para ids numéricos.
+    model_config = ConfigDict(extra="ignore", coerce_numbers_to_str=True)
+
+    # Se conserva el campo JSON `token`: el firmware podría enviarlo en el cuerpo.
+    token: Optional[str] = Field(None, max_length=512)
+    device_id: str = Field("sensor-esp8266", min_length=1, max_length=64)
+    source_type: str = Field("physical", min_length=1, max_length=32)
+    sensor_model: str = Field("MQ-135-raw", min_length=1, max_length=64)
+    raw_signal: float = Field(0.0, ge=-1e9, le=1e9, allow_inf_nan=False)
+    lat: float = Field(0.0, ge=-90.0, le=90.0, allow_inf_nan=False)
+    lon: float = Field(0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
+    sequence: int = Field(0, ge=0, le=2**53)
+    # Epoch en segundos (acepta float por compatibilidad; se trunca a int).
+    timestamp: Optional[float] = Field(None, ge=0, le=32_503_680_000, allow_inf_nan=False)
+
+
 @app.post("/api/telemetry")
 async def receive_telemetry(
-    payload: Dict[str, Any],
+    payload: Dict[str, Any] = Body(...),
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     """Recepción autenticada de telemetría IoT desde ESP8266/ESP32."""
-    expected_token = os.environ.get("API_AUTH_TOKEN", "your_secure_random_api_token_here")
+    expected_token = _get_expected_api_token()
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1]
+        token: Any = authorization.split(" ", 1)[1]
     else:
         token = payload.get("token")
 
-    if not token or token != expected_token:
+    # Autenticación antes de validar el cuerpo: un anónimo no recibe detalles del esquema.
+    if not isinstance(token, str) or not _token_matches(token, expected_token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token no autorizado")
 
-    device_id = str(payload.get("device_id", "sensor-esp8266"))
-    source_type = str(payload.get("source_type", "physical"))
-    sensor_model = str(payload.get("sensor_model", "MQ-135-raw"))
-    raw_signal = float(payload.get("raw_signal", 0.0))
-    lat = float(payload.get("lat", 0.0))
-    lon = float(payload.get("lon", 0.0))
-    sequence = int(payload.get("sequence", 0))
-    ts = int(payload.get("timestamp", datetime.now(timezone.utc).timestamp()))
+    try:
+        data = TelemetryPayload.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {"loc": list(err.get("loc", ())), "msg": err.get("msg"), "type": err.get("type")}
+                for err in exc.errors()
+            ],
+        ) from exc
+
+    device_id = data.device_id
+    source_type = data.source_type
+    sensor_model = data.sensor_model
+    raw_signal = data.raw_signal
+    lat = data.lat
+    lon = data.lon
+    sequence = data.sequence
+    ts = int(data.timestamp if data.timestamp is not None else datetime.now(timezone.utc).timestamp())
 
     init_db()
     conn = sqlite3.connect(_get_sqlite_path())
@@ -1725,6 +2160,13 @@ async def get_recent_telemetry(limit: int = Query(20, ge=1, le=200)) -> Dict[str
     finally:
         conn.close()
 
+    # Las coordenadas públicas se redondean (por defecto 4 decimales ≈ 11 m).
+    decimals = _telemetry_public_decimals()
+    for row in rows:
+        for coord in ("lat", "lon"):
+            if row.get(coord) is not None:
+                row[coord] = round(float(row[coord]), decimals)
+
     return {"count": len(rows), "records": rows}
 
 
@@ -1746,14 +2188,14 @@ async def run_daily_batch(
     Requiere cabecera `Authorization: Bearer <API_AUTH_TOKEN>`. Todas las lecturas
     generadas automáticamente se marcan explícitamente como `synthetic_declared`.
     """
-    expected_token = os.environ.get("API_AUTH_TOKEN", "your_secure_random_api_token_here")
+    expected_token = _get_expected_api_token()
     token = authorization.split(" ", 1)[1] if (authorization and authorization.startswith("Bearer ")) else None
-    if not token or token != expected_token:
+    if not _token_matches(token, expected_token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token no autorizado")
 
     req = payload or DailyBatchRequest()
     now_utc = datetime.now(timezone.utc)
-    day_str = (req.date or now_utc.strftime("%Y-%m-%d")).strip()
+    day_str = _validate_cron_date(req.date, now_utc.date())
     readings_count = max(1, min(12, req.readings_count))
 
     # Variación determinista suave por día para que cada fecha muestre lecturas realistas
@@ -1796,11 +2238,16 @@ async def run_daily_batch(
     home_res: Dict[str, Any] = {"skipped": True}
     business_res: Dict[str, Any] = {"skipped": True}
     if req.settle_onchain:
-        home_out = await settle_scenario(
-            SettleRequest(scenario="home_air", variant="valid", idempotency_key=home_key)
+        # El cron usa la lógica interna (no el handler público, que reserva `vera-daily-`)
+        # y espera al semáforo del puente en vez de recibir 429.
+        bridge_wait = float(max(1, _env_int("CONCORDIUM_BRIDGE_TIMEOUT_SECONDS", 120)))
+        home_out = await _settle_scenario_internal(
+            SettleRequest(scenario="home_air", variant="valid", idempotency_key=home_key),
+            bridge_wait_seconds=bridge_wait,
         )
-        business_out = await settle_scenario(
-            SettleRequest(scenario="business", variant="eligible", idempotency_key=business_key)
+        business_out = await _settle_scenario_internal(
+            SettleRequest(scenario="business", variant="eligible", idempotency_key=business_key),
+            bridge_wait_seconds=bridge_wait,
         )
         home_res = {
             "settled": home_out["settled"],

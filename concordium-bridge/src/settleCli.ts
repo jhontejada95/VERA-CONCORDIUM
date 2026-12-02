@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { AccountAddress, ContractAddress } from '@concordium/web-sdk';
+import type { ConcordiumGRPCNodeClient } from '@concordium/web-sdk/nodejs';
 import {
+  TransactionRejectedError,
   createConcordiumClient,
   loadConcordiumConfig,
+  sanitizeErrorMessage,
   submitContractUpdate,
   submitRegisterData,
+  type ConcordiumBridgeConfig,
 } from './client.js';
 
 export interface ImpactSplitInput {
@@ -31,7 +35,7 @@ export interface SettleCliInput {
   impact_treasury_subindex?: number;
 }
 
-function toFixed32Bytes(hexOrText: string): Buffer {
+export function toFixed32Bytes(hexOrText: string): Buffer {
   const clean = hexOrText.startsWith('0x') ? hexOrText.slice(2) : hexOrText;
   if (/^[0-9a-fA-F]{64}$/.test(clean)) {
     return Buffer.from(clean, 'hex');
@@ -107,6 +111,199 @@ export function encodeAllocateImpactParams(
   ]);
 }
 
+export type OptionalStepStatus = 'success' | 'failed' | 'skipped';
+
+/** Salida de éxito de settleCli (los pasos opcionales pueden haber fallado sin abortar). */
+export interface SettleCliSuccessOutput {
+  ok: true;
+  mode: 'testnet_live';
+  evidence_tx_hash: string | null;
+  tx_hash: string;
+  art12_status: OptionalStepStatus;
+  art12_register_data_tx_hash: string | null;
+  art12_error?: string;
+  impact_status: OptionalStepStatus;
+  impact_tx_hash: string | null;
+  impact_error?: string;
+}
+
+/** Salida de fallo de settleCli: un paso obligatorio fue rechazado o falló. */
+export interface SettleCliFailureOutput {
+  ok: false;
+  error: string;
+  failed_step?: 'input' | 'config' | 'register_evidence' | 'settle_reward';
+  /** Hash de la tx rechazada on-chain, si llegó a enviarse. */
+  failed_tx_hash?: string;
+  /** Hash de register_evidence si ya se había finalizado antes del fallo. */
+  evidence_tx_hash?: string | null;
+}
+
+export type SettleCliOutput = SettleCliSuccessOutput | SettleCliFailureOutput;
+
+/** Dependencias inyectables (los tests pasan un cliente gRPC simulado). */
+export interface SettleCliDeps {
+  client: ConcordiumGRPCNodeClient;
+  cfg: ConcordiumBridgeConfig;
+  submitContractUpdate?: typeof submitContractUpdate;
+  submitRegisterData?: typeof submitRegisterData;
+}
+
+/** Error interno que marca qué paso obligatorio falló. */
+class RequiredStepError extends Error {
+  readonly step: NonNullable<SettleCliFailureOutput['failed_step']>;
+  readonly original: unknown;
+  constructor(step: NonNullable<SettleCliFailureOutput['failed_step']>, cause: unknown) {
+    super(sanitizeErrorMessage(cause));
+    this.name = 'RequiredStepError';
+    this.step = step;
+    this.original = cause;
+  }
+}
+
+function describeStepError(step: string, err: unknown): string {
+  if (err instanceof TransactionRejectedError) {
+    const tag = err.rejectTag ? ` (${err.rejectTag})` : '';
+    return `${step} rechazada on-chain${tag}`;
+  }
+  return `${step} falló: ${sanitizeErrorMessage(err)}`;
+}
+
+/**
+ * Ejecuta la liquidación completa. Los pasos obligatorios (`register_evidence`,
+ * `settle_reward`) devuelven `ok:false` si fallan; los opcionales (RegisterData
+ * Art. 12 y `allocate_impact`) informan su estado sin abortar, porque el pago
+ * ya se realizó.
+ */
+export async function runSettle(input: SettleCliInput, deps: SettleCliDeps): Promise<SettleCliOutput> {
+  const { client, cfg } = deps;
+  const submitUpdate = deps.submitContractUpdate ?? submitContractUpdate;
+  const submitData = deps.submitRegisterData ?? submitRegisterData;
+
+  let evidenceTxHash: string | null = null;
+
+  try {
+    if (input.register_evidence !== false && cfg.contracts.evidenceRegistry) {
+      const regBytes = encodeRegisterEvidenceParams(input);
+      try {
+        const regResult = await submitUpdate(client, {
+          contract: cfg.contracts.evidenceRegistry,
+          receiveName: 'evidence_registry.register_evidence',
+          parameterBytes: regBytes,
+          waitForFinalization: true,
+        });
+        evidenceTxHash = regResult.transactionHash.toString();
+      } catch (err) {
+        throw new RequiredStepError('register_evidence', err);
+      }
+    }
+
+    const targetRewardPool =
+      input.reward_pool_index !== undefined
+        ? ContractAddress.create(
+            BigInt(input.reward_pool_index),
+            BigInt(input.reward_pool_subindex ?? 0)
+          )
+        : cfg.contracts.rewardPool;
+
+    if (!targetRewardPool) {
+      throw new RequiredStepError(
+        'config',
+        new Error('CONCORDIUM_REWARD_POOL_INDEX no está configurado')
+      );
+    }
+
+    let settleTxHash: string;
+    try {
+      const settleBytes = encodeSettleRewardParams(input);
+      const settleResult = await submitUpdate(client, {
+        contract: targetRewardPool,
+        receiveName: 'reward_pool.settle_reward',
+        parameterBytes: settleBytes,
+        waitForFinalization: true,
+      });
+      settleTxHash = settleResult.transactionHash.toString();
+    } catch (err) {
+      throw new RequiredStepError('settle_reward', err);
+    }
+
+    // Paso opcional: RegisterData nativo que ancla el hash del log EU AI Act Art. 12.
+    let art12Status: OptionalStepStatus = 'skipped';
+    let art12TxHash: string | null = null;
+    let art12Error: string | undefined;
+    if (input.art12_log_hash) {
+      try {
+        const registerDataResult = await submitData(client, {
+          dataBytes: toFixed32Bytes(input.art12_log_hash),
+          waitForFinalization: true,
+        });
+        art12TxHash = registerDataResult.transactionHash.toString();
+        art12Status = 'success';
+      } catch (err) {
+        art12Status = 'failed';
+        art12Error = describeStepError('RegisterData (Art. 12)', err);
+      }
+    }
+
+    // Paso opcional: enrutado de impacto en impact_treasury (Bounded Spends).
+    let impactStatus: OptionalStepStatus = 'skipped';
+    let impactTxHash: string | null = null;
+    let impactError: string | undefined;
+    const targetImpactTreasury =
+      input.impact_treasury_index !== undefined
+        ? ContractAddress.create(
+            BigInt(input.impact_treasury_index),
+            BigInt(input.impact_treasury_subindex ?? 0)
+          )
+        : cfg.contracts.impactTreasury;
+
+    if (input.impact_split && targetImpactTreasury) {
+      try {
+        const impactBytes = encodeAllocateImpactParams(input.evidence_id, input.impact_split);
+        const impactResult = await submitUpdate(client, {
+          contract: targetImpactTreasury,
+          receiveName: 'impact_treasury.allocate_impact',
+          parameterBytes: impactBytes,
+          amountMicroCcd: BigInt(Math.trunc(input.amount_micro_ccd)),
+          waitForFinalization: true,
+        });
+        impactTxHash = impactResult.transactionHash.toString();
+        impactStatus = 'success';
+      } catch (err) {
+        impactStatus = 'failed';
+        impactError = describeStepError('allocate_impact', err);
+      }
+    }
+
+    const output: SettleCliSuccessOutput = {
+      ok: true,
+      mode: 'testnet_live',
+      evidence_tx_hash: evidenceTxHash,
+      tx_hash: settleTxHash,
+      art12_status: art12Status,
+      art12_register_data_tx_hash: art12TxHash,
+      impact_status: impactStatus,
+      impact_tx_hash: impactTxHash,
+    };
+    if (art12Error) output.art12_error = art12Error;
+    if (impactError) output.impact_error = impactError;
+    return output;
+  } catch (err) {
+    if (err instanceof RequiredStepError) {
+      const failure: SettleCliFailureOutput = {
+        ok: false,
+        error: describeStepError(err.step, err.original),
+        failed_step: err.step,
+        evidence_tx_hash: evidenceTxHash,
+      };
+      if (err.original instanceof TransactionRejectedError) {
+        failure.failed_tx_hash = err.original.transactionHash;
+      }
+      return failure;
+    }
+    return { ok: false, error: sanitizeErrorMessage(err) };
+  }
+}
+
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
@@ -115,12 +312,24 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').trim();
 }
 
-async function main() {
-  const raw = await readStdin();
+function parseInput(raw: string): SettleCliInput {
   if (!raw) {
-    throw new Error('Empty JSON input on stdin');
+    throw new Error('Entrada JSON vacía en stdin');
   }
-  const input = JSON.parse(raw) as SettleCliInput;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('Entrada JSON inválida en stdin');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Entrada JSON inválida en stdin');
+  }
+  return parsed as SettleCliInput;
+}
+
+async function main(): Promise<SettleCliOutput> {
+  const input = parseInput(await readStdin());
   const cfg = loadConcordiumConfig();
   const client = createConcordiumClient({
     host: cfg.grpcHost,
@@ -128,83 +337,7 @@ async function main() {
     useTls: cfg.useTls,
     timeoutMs: cfg.timeoutMs,
   });
-
-  let evidenceTxHash: string | undefined;
-
-  if (input.register_evidence !== false && cfg.contracts.evidenceRegistry) {
-    const regBytes = encodeRegisterEvidenceParams(input);
-    const regResult = await submitContractUpdate(client, {
-      contract: cfg.contracts.evidenceRegistry,
-      receiveName: 'evidence_registry.register_evidence',
-      parameterBytes: regBytes,
-      waitForFinalization: true,
-    });
-    evidenceTxHash = regResult.transactionHash.toString();
-  }
-
-  const targetRewardPool =
-    input.reward_pool_index !== undefined
-      ? ContractAddress.create(
-          BigInt(input.reward_pool_index),
-          BigInt(input.reward_pool_subindex ?? 0)
-        )
-      : cfg.contracts.rewardPool;
-
-  if (!targetRewardPool) {
-    throw new Error('CONCORDIUM_REWARD_POOL_INDEX is not configured in environment');
-  }
-
-  const settleBytes = encodeSettleRewardParams(input);
-  const settleResult = await submitContractUpdate(client, {
-    contract: targetRewardPool,
-    receiveName: 'reward_pool.settle_reward',
-    parameterBytes: settleBytes,
-    waitForFinalization: true,
-  });
-
-  // Optional native RegisterData transaction anchoring the EU AI Act Art. 12 audit log hash
-  let art12RegisterDataTxHash: string | undefined;
-  if (input.art12_log_hash) {
-    const logHashBytes = toFixed32Bytes(input.art12_log_hash);
-    const registerDataResult = await submitRegisterData(client, {
-      dataBytes: logHashBytes,
-      waitForFinalization: true,
-    });
-    art12RegisterDataTxHash = registerDataResult.transactionHash.toString();
-  }
-
-  // Optional autonomous impact routing into impact_treasury (Bounded Spends)
-  let impactTxHash: string | undefined;
-  const targetImpactTreasury =
-    input.impact_treasury_index !== undefined
-      ? ContractAddress.create(
-          BigInt(input.impact_treasury_index),
-          BigInt(input.impact_treasury_subindex ?? 0)
-        )
-      : cfg.contracts.impactTreasury;
-
-  if (input.impact_split && targetImpactTreasury) {
-    const impactBytes = encodeAllocateImpactParams(input.evidence_id, input.impact_split);
-    const impactResult = await submitContractUpdate(client, {
-      contract: targetImpactTreasury,
-      receiveName: 'impact_treasury.allocate_impact',
-      parameterBytes: impactBytes,
-      amountMicroCcd: BigInt(Math.trunc(input.amount_micro_ccd)),
-      waitForFinalization: true,
-    });
-    impactTxHash = impactResult.transactionHash.toString();
-  }
-
-  process.stdout.write(
-    JSON.stringify({
-      ok: true,
-      mode: 'testnet_live',
-      evidence_tx_hash: evidenceTxHash,
-      tx_hash: settleResult.transactionHash.toString(),
-      art12_register_data_tx_hash: art12RegisterDataTxHash,
-      impact_tx_hash: impactTxHash,
-    })
-  );
+  return runSettle(input, { client, cfg });
 }
 
 const isMainModule =
@@ -212,9 +345,15 @@ const isMainModule =
   process.argv[1].replace(/\\/g, '/').endsWith('/settleCli.js');
 
 if (isMainModule) {
-  main().catch((err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stdout.write(JSON.stringify({ ok: false, error: message }));
-    process.exitCode = 1;
-  });
+  main()
+    .then((output) => {
+      process.stdout.write(JSON.stringify(output));
+      process.exitCode = output.ok ? 0 : 1;
+    })
+    .catch((err: unknown) => {
+      // Nunca se imprime el stack: solo un mensaje saneado.
+      const failure: SettleCliFailureOutput = { ok: false, error: sanitizeErrorMessage(err) };
+      process.stdout.write(JSON.stringify(failure));
+      process.exitCode = 1;
+    });
 }

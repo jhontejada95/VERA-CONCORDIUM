@@ -31,9 +31,90 @@ import {
 } from '@concordium/web-sdk';
 import { ConcordiumGRPCNodeClient, credentials } from '@concordium/web-sdk/nodejs';
 
-// Load root .env if present (does not override already defined environment variables)
-dotenv.config({ path: resolve(process.cwd(), '.env') });
-dotenv.config({ path: resolve(process.cwd(), '..', '.env') });
+// Load root .env if present (does not override already defined environment variables).
+// VERA_BRIDGE_SKIP_DOTENV=true lo desactiva (lo usan los tests para no cargar credenciales reales).
+if (process.env.VERA_BRIDGE_SKIP_DOTENV?.trim().toLowerCase() !== 'true') {
+  dotenv.config({ path: resolve(process.cwd(), '.env') });
+  dotenv.config({ path: resolve(process.cwd(), '..', '.env') });
+}
+
+/**
+ * Error tipado: la transacción se finalizó on-chain pero fue rechazada
+ * (`transactionType === 'failed'`). Incluye el hash y el `rejectReason`
+ * serializado (bigint → string) para que los CLI devuelvan `ok:false`.
+ */
+export class TransactionRejectedError extends Error {
+  readonly transactionHash: string;
+  /** `rejectReason` serializado en JSON (bigint convertidos a string). */
+  readonly rejectReason: string;
+  /** Etiqueta del rechazo (p. ej. `RejectedReceive`, `ModuleHashAlreadyExists`), si existe. */
+  readonly rejectTag?: string;
+
+  constructor(transactionHash: string, rejectReasonRaw: unknown) {
+    const serialized = safeJsonStringify(rejectReasonRaw);
+    super(`Transacción rechazada on-chain (${transactionHash}): ${serialized}`);
+    this.name = 'TransactionRejectedError';
+    this.transactionHash = transactionHash;
+    this.rejectReason = serialized;
+    const tag =
+      rejectReasonRaw && typeof rejectReasonRaw === 'object'
+        ? (rejectReasonRaw as Record<string, unknown>).tag
+        : undefined;
+    this.rejectTag = typeof tag === 'string' ? tag : undefined;
+  }
+}
+
+/**
+ * JSON.stringify tolerante a bigint (se serializan como string).
+ */
+export function safeJsonStringify(value: unknown): string {
+  try {
+    const out = JSON.stringify(value, (_key, v) => (typeof v === 'bigint' ? v.toString() : v));
+    return out === undefined ? 'null' : out;
+  } catch {
+    return '"<rejectReason no serializable>"';
+  }
+}
+
+/**
+ * Lanza TransactionRejectedError si el summary finalizado corresponde a una
+ * transacción de cuenta rechazada. Acepta tanto `BlockItemSummaryInBlock`
+ * como el `BlockItemSummary` interno.
+ */
+export function assertTransactionSucceeded(
+  transactionHash: string,
+  summaryInBlock: BlockItemSummaryInBlock | undefined
+): void {
+  const raw = summaryInBlock as unknown as Record<string, unknown> | undefined;
+  const inner = (raw?.summary as Record<string, unknown> | undefined) ?? raw;
+  if (!inner) {
+    return;
+  }
+  const isAccountTx = inner.type === undefined || inner.type === 'accountTransaction';
+  if (isAccountTx && inner.transactionType === 'failed') {
+    throw new TransactionRejectedError(transactionHash, inner.rejectReason);
+  }
+}
+
+const MAX_ERROR_MESSAGE_LENGTH = 300;
+
+/**
+ * Devuelve un mensaje de error apto para la salida de los CLI: solo `message`
+ * (nunca el stack), primera línea, rutas absolutas de ficheros ocultas y
+ * longitud acotada.
+ */
+export function sanitizeErrorMessage(err: unknown): string {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const firstLine = (rawMessage.split(/\r?\n/)[0] ?? '').trim();
+  // Oculta rutas absolutas tipo /home/x/y o C:\x\y (no afecta a URLs con "://").
+  const redacted = firstLine
+    .replace(/(^|[\s'"(=])\/(?:[^\s'"()/]+\/)+[^\s'"()]*/g, '$1<ruta>')
+    .replace(/(^|[\s'"(=])[A-Za-z]:\\[^\s'"()]*/g, '$1<ruta>');
+  const message = redacted || 'Error desconocido en el puente Concordium';
+  return message.length > MAX_ERROR_MESSAGE_LENGTH
+    ? `${message.slice(0, MAX_ERROR_MESSAGE_LENGTH)}…`
+    : message;
+}
 
 export interface ConcordiumBridgeConfig {
   grpcHost: string;
@@ -272,27 +353,73 @@ export function loadAccountSignerFromEnv(
   const walletPath = env.CONCORDIUM_AGENT_PRIVATE_KEY_PATH?.trim();
   const addressEnv = env.CONCORDIUM_AGENT_ACCOUNT_ADDRESS?.trim();
 
+  // Los errores de esta función son fijos a propósito: nunca incluyen la ruta
+  // del wallet ni fragmentos de su contenido (p. ej. el JSON.parse de V8
+  // revelaría los primeros caracteres de una clave hex en bruto).
+  const address = parseAgentAddress(addressEnv);
+
   if (walletPath) {
-    const resolvedPath = resolve(process.cwd(), walletPath);
-    const rawWallet = readFileSync(resolvedPath, 'utf8');
-    const parsed = parseWallet(rawWallet);
-    return {
-      signer: buildAccountSigner(parsed),
-      address: AccountAddress.fromBase58(addressEnv || parsed.value.address),
-    };
+    let signer: AccountSigner;
+    let walletAddress: string;
+    try {
+      const resolvedPath = resolve(process.cwd(), walletPath);
+      const rawWallet = readFileSync(resolvedPath, 'utf8');
+      const parsed = parseWallet(rawWallet);
+      signer = buildAccountSigner(parsed);
+      walletAddress = parsed.value.address;
+    } catch {
+      throw new Error('wallet export inválido o ilegible');
+    }
+    // Verificación offline: si el wallet export trae su dirección y también se
+    // configuró CONCORDIUM_AGENT_ACCOUNT_ADDRESS, deben coincidir.
+    let walletAccount: AccountAddress.Type;
+    try {
+      walletAccount = AccountAddress.fromBase58(walletAddress);
+    } catch {
+      throw new Error('wallet export inválido o ilegible');
+    }
+    if (address && !AccountAddress.equals(address, walletAccount)) {
+      throw new Error(
+        'CONCORDIUM_AGENT_ACCOUNT_ADDRESS no coincide con la cuenta del wallet export'
+      );
+    }
+    return { signer, address: address ?? walletAccount };
   }
 
   const privateKeyHex = env.CONCORDIUM_AGENT_PRIVATE_KEY?.trim();
   if (privateKeyHex) {
-    return {
-      signer: buildBasicAccountSigner(privateKeyHex),
-      address: addressEnv ? AccountAddress.fromBase58(addressEnv) : undefined,
-    };
+    // Nota: con una clave Ed25519 en bruto no se puede comprobar sin red que
+    // corresponda a CONCORDIUM_AGENT_ACCOUNT_ADDRESS (habría que consultar las
+    // credenciales de la cuenta con getAccountInfo). El nodo rechazará la firma.
+    if (!/^(0x)?[0-9a-fA-F]{64}$/.test(privateKeyHex)) {
+      throw new Error('clave del agente inválida');
+    }
+    let signer: AccountSigner;
+    try {
+      signer = buildBasicAccountSigner(privateKeyHex.replace(/^0x/, ''));
+    } catch {
+      throw new Error('clave del agente inválida');
+    }
+    return { signer, address };
   }
 
   throw new Error(
     'Missing agent credentials in environment: set CONCORDIUM_AGENT_PRIVATE_KEY_PATH or CONCORDIUM_AGENT_PRIVATE_KEY'
   );
+}
+
+/**
+ * Parsea CONCORDIUM_AGENT_ACCOUNT_ADDRESS con un error fijo (sin eco del valor).
+ */
+function parseAgentAddress(addressEnv: string | undefined): AccountAddress.Type | undefined {
+  if (!addressEnv) {
+    return undefined;
+  }
+  try {
+    return AccountAddress.fromBase58(addressEnv);
+  } catch {
+    throw new Error('CONCORDIUM_AGENT_ACCOUNT_ADDRESS no es una dirección Concordium válida');
+  }
 }
 
 export interface BuildUpdateContractTxParams {
@@ -363,6 +490,8 @@ export async function signAndSendTransaction(
     transactionHash,
     finalizationTimeoutMs
   );
+  // C2: una tx finalizada puede haber sido rechazada por el contrato o el nodo.
+  assertTransactionSucceeded(transactionHash.toString(), summary);
   return { transactionHash, summary };
 }
 
