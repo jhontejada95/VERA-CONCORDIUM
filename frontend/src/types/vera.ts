@@ -20,6 +20,8 @@ export interface AgentStatusResponse {
     readonly cis8: ContractRef;
     readonly evidence_registry: ContractRef;
     readonly reward_pool: ContractRef;
+    readonly business_reward_pool?: ContractRef;
+    readonly impact_treasury?: ContractRef;
   };
   readonly policy_hashes: {
     readonly home_air: string;
@@ -120,6 +122,65 @@ export interface ScenarioResponse {
   readonly idempotency_key: string;
 }
 
+export interface ImpactSplit {
+  readonly sensors_bps: number;
+  readonly reforestation_bps: number;
+  readonly reserve_bps: number;
+}
+
+export interface ImpactAllocationRecord {
+  readonly evidence_id: string;
+  readonly scenario: string;
+  readonly total_micro_ccd: number;
+  readonly sensors_micro_ccd: number;
+  readonly reforestation_micro_ccd: number;
+  readonly reserve_micro_ccd: number;
+  readonly sensors_bps: number;
+  readonly reforestation_bps: number;
+  readonly reserve_bps: number;
+  readonly impact_tx_hash?: string | null;
+  readonly art12_log_hash: string;
+  readonly art12_register_data_tx_hash?: string | null;
+  readonly reward_tx_hash?: string | null;
+  readonly evidence_tx_hash?: string | null;
+  readonly policy_hash: string;
+  readonly timestamp: number;
+}
+
+export interface ImpactCause {
+  readonly cause_id: number;
+  readonly slug: string;
+  readonly name_en: string;
+  readonly name_es: string;
+  readonly description_en: string;
+  readonly description_es: string;
+  readonly total_micro_ccd: number;
+  readonly total_ccd: number;
+  readonly active: boolean;
+}
+
+export interface ImpactTreasuryResponse {
+  readonly contract: {
+    readonly index: number;
+    readonly subindex: number;
+    readonly ccdscan_url: string | null;
+  };
+  readonly bounded_spend_policy: {
+    readonly max_single_allocation_ccd: number;
+    readonly total_budget_cap_ccd: number;
+    readonly whitelisted_causes_only: boolean;
+    readonly zero_wallet_user_ux: boolean;
+    readonly roadmap_alignment: string;
+  };
+  readonly totals: {
+    readonly allocation_count: number;
+    readonly total_micro_ccd: number;
+    readonly total_ccd: number;
+  };
+  readonly causes: readonly ImpactCause[];
+  readonly recent_allocations: readonly ImpactAllocationRecord[];
+}
+
 export interface SettlementResponse {
   readonly settled: boolean;
   readonly mode?: 'testnet_simulated' | 'testnet_live';
@@ -129,6 +190,10 @@ export interface SettlementResponse {
   readonly policy_hash: string;
   readonly tx_hash?: string;
   readonly evidence_tx_hash?: string | null;
+  readonly art12_log_hash?: string;
+  readonly art12_register_data_tx_hash?: string | null;
+  readonly impact_tx_hash?: string | null;
+  readonly impact_allocation?: ImpactAllocationRecord | null;
   readonly amount_micro_ccd?: number;
   readonly recipient?: string;
   readonly evaluation: PolicyEvaluation;

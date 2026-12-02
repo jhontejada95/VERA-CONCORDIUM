@@ -4,7 +4,14 @@ import {
   createConcordiumClient,
   loadConcordiumConfig,
   submitContractUpdate,
+  submitRegisterData,
 } from './client.js';
+
+export interface ImpactSplitInput {
+  sensors_bps: number;
+  reforestation_bps: number;
+  reserve_bps: number;
+}
 
 export interface SettleCliInput {
   evidence_id: string;
@@ -18,6 +25,10 @@ export interface SettleCliInput {
   register_evidence?: boolean;
   reward_pool_index?: number;
   reward_pool_subindex?: number;
+  art12_log_hash?: string;
+  impact_split?: ImpactSplitInput;
+  impact_treasury_index?: number;
+  impact_treasury_subindex?: number;
 }
 
 function toFixed32Bytes(hexOrText: string): Buffer {
@@ -37,6 +48,12 @@ function writeU64LE(value: bigint): Buffer {
 function writeU32LE(value: number): Buffer {
   const buf = Buffer.alloc(4);
   buf.writeUInt32LE(value, 0);
+  return buf;
+}
+
+function writeU16LE(value: number): Buffer {
+  const buf = Buffer.alloc(2);
+  buf.writeUInt16LE(value, 0);
   return buf;
 }
 
@@ -72,6 +89,22 @@ export function encodeSettleRewardParams(input: SettleCliInput): Uint8Array {
   const calibrationExpiry = writeU64LE(BigInt(Math.trunc(input.calibration_expires_at_ms)));
 
   return Buffer.concat([recipient, evidenceId, policyHash, amount, calibrationExpiry]);
+}
+
+/**
+ * Serializes `impact_treasury::AllocateImpactParams` in Concordium binary format (38 bytes).
+ */
+export function encodeAllocateImpactParams(
+  evidenceIdHexOrText: string,
+  split: ImpactSplitInput
+): Uint8Array {
+  const evidenceId = toFixed32Bytes(evidenceIdHexOrText);
+  return Buffer.concat([
+    evidenceId,
+    writeU16LE(Math.trunc(split.sensors_bps)),
+    writeU16LE(Math.trunc(split.reforestation_bps)),
+    writeU16LE(Math.trunc(split.reserve_bps)),
+  ]);
 }
 
 async function readStdin(): Promise<string> {
@@ -129,12 +162,47 @@ async function main() {
     waitForFinalization: true,
   });
 
+  // Optional native RegisterData transaction anchoring the EU AI Act Art. 12 audit log hash
+  let art12RegisterDataTxHash: string | undefined;
+  if (input.art12_log_hash) {
+    const logHashBytes = toFixed32Bytes(input.art12_log_hash);
+    const registerDataResult = await submitRegisterData(client, {
+      dataBytes: logHashBytes,
+      waitForFinalization: true,
+    });
+    art12RegisterDataTxHash = registerDataResult.transactionHash.toString();
+  }
+
+  // Optional autonomous impact routing into impact_treasury (Bounded Spends)
+  let impactTxHash: string | undefined;
+  const targetImpactTreasury =
+    input.impact_treasury_index !== undefined
+      ? ContractAddress.create(
+          BigInt(input.impact_treasury_index),
+          BigInt(input.impact_treasury_subindex ?? 0)
+        )
+      : cfg.contracts.impactTreasury;
+
+  if (input.impact_split && targetImpactTreasury) {
+    const impactBytes = encodeAllocateImpactParams(input.evidence_id, input.impact_split);
+    const impactResult = await submitContractUpdate(client, {
+      contract: targetImpactTreasury,
+      receiveName: 'impact_treasury.allocate_impact',
+      parameterBytes: impactBytes,
+      amountMicroCcd: BigInt(Math.trunc(input.amount_micro_ccd)),
+      waitForFinalization: true,
+    });
+    impactTxHash = impactResult.transactionHash.toString();
+  }
+
   process.stdout.write(
     JSON.stringify({
       ok: true,
       mode: 'testnet_live',
       evidence_tx_hash: evidenceTxHash,
       tx_hash: settleResult.transactionHash.toString(),
+      art12_register_data_tx_hash: art12RegisterDataTxHash,
+      impact_tx_hash: impactTxHash,
     })
   );
 }

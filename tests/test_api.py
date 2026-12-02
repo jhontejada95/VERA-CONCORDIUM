@@ -157,6 +157,57 @@ class TestVeraFastApi(unittest.TestCase):
         self.assertFalse(d2["home_air"]["settled"])
         self.assertFalse(d2["business"]["settled"])
 
+    def test_impact_treasury_and_eu_ai_act_art12(self) -> None:
+        # Invalid basis points sum must fail with 422
+        bad = self.client.post(
+            "/api/settle",
+            json={
+                "scenario": "home_air",
+                "variant": "valid",
+                "idempotency_key": "impact-bad-bps-01",
+                "impact_split": {"sensors_bps": 5000, "reforestation_bps": 3000, "reserve_bps": 1000},
+            },
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        # Valid custom split (60% sensors / 30% reforestation / 10% reserve)
+        ok = self.client.post(
+            "/api/settle",
+            json={
+                "scenario": "home_air",
+                "variant": "valid",
+                "idempotency_key": "impact-valid-01",
+                "impact_split": {"sensors_bps": 6000, "reforestation_bps": 3000, "reserve_bps": 1000},
+            },
+        )
+        self.assertEqual(ok.status_code, 200)
+        body = ok.json()
+        self.assertTrue(body["settled"])
+        self.assertTrue(body.get("art12_log_hash"))
+        self.assertTrue(body.get("art12_register_data_tx_hash"))
+        self.assertTrue(body.get("impact_tx_hash"))
+        self.assertEqual(body["impact_allocation"]["sensors_bps"], 6000)
+
+        # Treasury ledger must reflect the allocation
+        treasury = self.client.get("/api/impact-treasury")
+        self.assertEqual(treasury.status_code, 200)
+        t_json = treasury.json()
+        self.assertEqual(t_json["totals"]["allocation_count"], 1)
+        self.assertEqual(len(t_json["causes"]), 3)
+        self.assertEqual(t_json["causes"][0]["total_micro_ccd"], 600_000)
+        self.assertEqual(t_json["causes"][1]["total_micro_ccd"], 300_000)
+        self.assertEqual(t_json["causes"][2]["total_micro_ccd"], 100_000)
+
+        # EU AI Act Article 12 compliance bundle
+        art12 = self.client.get("/api/compliance/eu-ai-act-art12/impact-valid-01")
+        self.assertEqual(art12.status_code, 200)
+        a_json = art12.json()
+        self.assertTrue(a_json["record_found"])
+        self.assertIn("Article 12", a_json["standard"])
+        self.assertTrue(a_json["deterministic_vs_ai_boundary"]["deterministic_policy_engine_controls_payout"])
+        self.assertFalse(a_json["deterministic_vs_ai_boundary"]["llm_has_payout_authority"])
+        self.assertEqual(a_json["onchain_audit_trail"]["art12_log_hash"], body["art12_log_hash"])
+
     def test_root_serves_react_spa_when_built(self) -> None:
         dist_index = main.FRONTEND_DIST_DIR / "index.html"
         res = self.client.get("/")

@@ -2,6 +2,8 @@ import { buildApiUrl } from '@/lib/env';
 import type {
   AgentCardState,
   AgentStatusResponse,
+  ImpactSplit,
+  ImpactTreasuryResponse,
   JuryCaseKind,
   ScenarioKind,
   ScenarioResponse,
@@ -16,6 +18,8 @@ export const API_PATHS = {
   settle: '/api/settle',
   telemetryRecent: '/api/telemetry/recent',
   agentCard: '/.well-known/agent-card.json',
+  impactTreasury: '/api/impact-treasury',
+  euAiActArt12: '/api/compliance/eu-ai-act-art12',
 } as const;
 
 export class ApiError extends Error {
@@ -64,12 +68,14 @@ export interface SettleRequestBody {
   readonly tampered: boolean;
   readonly replay: false;
   readonly idempotency_key: string;
+  readonly impact_split?: ImpactSplit;
 }
 
 export function buildSettleBody(
   scenario: ScenarioKind,
   juryCase: JuryCaseKind,
-  idempotencyKey: string
+  idempotencyKey: string,
+  impactSplit?: ImpactSplit
 ): SettleRequestBody {
   const variant =
     juryCase === 'eligible'
@@ -90,6 +96,7 @@ export function buildSettleBody(
     tampered: juryCase === 'tampered',
     replay: false,
     idempotency_key: idempotencyKey,
+    ...(impactSplit ? { impact_split: impactSplit } : {}),
   };
 }
 
@@ -127,4 +134,12 @@ export async function getAgentCard(): Promise<AgentCardState> {
     cardHash: res.headers.get('X-Agent-Card-Hash') ?? '',
     agentStatus: res.headers.get('X-Agent-Status') ?? 'Unknown',
   };
+}
+
+export async function getImpactTreasury(): Promise<ImpactTreasuryResponse> {
+  return (await requestJson<ImpactTreasuryResponse>(API_PATHS.impactTreasury)).data;
+}
+
+export async function getEuAiActArt12(evidenceId: string): Promise<Record<string, unknown>> {
+  return (await requestJson<Record<string, unknown>>(`${API_PATHS.euAiActArt12}/${encodeURIComponent(evidenceId)}`)).data;
 }

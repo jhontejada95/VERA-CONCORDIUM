@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "evidence_registry",
     "reward_pool",
+    "impact_treasury",
 ]
 
 [workspace.package]

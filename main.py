@@ -63,8 +63,12 @@ def _submit_onchain_settlement(
     calibration_hours: int,
     reward_pool_index: Optional[int] = None,
     reward_pool_subindex: int = 0,
-) -> Tuple[str, Optional[str]]:
-    """Invoca concordium-bridge/dist/settleCli.js para registrar evidencia y liquidar en Concordium Testnet."""
+    art12_log_hash: Optional[str] = None,
+    impact_split: Optional[Dict[str, int]] = None,
+    impact_treasury_index: Optional[int] = None,
+    impact_treasury_subindex: int = 0,
+) -> Dict[str, Optional[str]]:
+    """Invoca concordium-bridge/dist/settleCli.js para registrar evidencia, liquidar, anclar Art. 12 y enrutar impacto."""
     if not BRIDGE_SETTLE_CLI.is_file():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -88,7 +92,13 @@ def _submit_onchain_settlement(
     if reward_pool_index is not None:
         cli_payload["reward_pool_index"] = reward_pool_index
         cli_payload["reward_pool_subindex"] = reward_pool_subindex
-    timeout_seconds = _env_int("CONCORDIUM_BRIDGE_TIMEOUT_SECONDS", 60)
+    if art12_log_hash:
+        cli_payload["art12_log_hash"] = art12_log_hash
+    if impact_split and impact_treasury_index is not None and impact_treasury_index > 0:
+        cli_payload["impact_split"] = impact_split
+        cli_payload["impact_treasury_index"] = impact_treasury_index
+        cli_payload["impact_treasury_subindex"] = impact_treasury_subindex
+    timeout_seconds = _env_int("CONCORDIUM_BRIDGE_TIMEOUT_SECONDS", 120)
     node_bin = os.environ.get("NODE_BIN", "node")
 
     try:
@@ -120,7 +130,12 @@ def _submit_onchain_settlement(
             detail=f"Fallo en liquidación on-chain Concordium: {err_msg}",
         )
 
-    return str(parsed["tx_hash"]), parsed.get("evidence_tx_hash")
+    return {
+        "tx_hash": str(parsed["tx_hash"]),
+        "evidence_tx_hash": parsed.get("evidence_tx_hash"),
+        "art12_register_data_tx_hash": parsed.get("art12_register_data_tx_hash"),
+        "impact_tx_hash": parsed.get("impact_tx_hash"),
+    }
 
 
 def _get_sqlite_path() -> str:
@@ -185,6 +200,29 @@ def init_db(db_path: Optional[str] = None) -> None:
                 recipient TEXT NOT NULL,
                 amount REAL NOT NULL,
                 tx_hash TEXT,
+                timestamp INTEGER NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS impact_allocations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                evidence_id TEXT UNIQUE NOT NULL,
+                scenario TEXT NOT NULL,
+                total_micro_ccd INTEGER NOT NULL,
+                sensors_micro_ccd INTEGER NOT NULL,
+                reforestation_micro_ccd INTEGER NOT NULL,
+                reserve_micro_ccd INTEGER NOT NULL,
+                sensors_bps INTEGER NOT NULL,
+                reforestation_bps INTEGER NOT NULL,
+                reserve_bps INTEGER NOT NULL,
+                impact_tx_hash TEXT,
+                art12_log_hash TEXT NOT NULL,
+                art12_register_data_tx_hash TEXT,
+                reward_tx_hash TEXT,
+                evidence_tx_hash TEXT,
+                policy_hash TEXT NOT NULL,
                 timestamp INTEGER NOT NULL
             )
             """
@@ -278,6 +316,86 @@ def _save_settlement_in_db(
         conn.close()
 
 
+def _save_impact_allocation_in_db(
+    *,
+    evidence_id: str,
+    scenario: str,
+    total_micro_ccd: int,
+    sensors_bps: int,
+    reforestation_bps: int,
+    reserve_bps: int,
+    impact_tx_hash: Optional[str],
+    art12_log_hash: str,
+    art12_register_data_tx_hash: Optional[str],
+    reward_tx_hash: Optional[str],
+    evidence_tx_hash: Optional[str],
+    policy_hash: str,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persiste la asignación de impacto y el anclaje EU AI Act Art. 12 en SQLite."""
+    init_db(db_path)
+    sensors_micro = (total_micro_ccd * sensors_bps) // 10_000
+    reforestation_micro = (total_micro_ccd * reforestation_bps) // 10_000
+    reserve_micro = max(0, total_micro_ccd - sensors_micro - reforestation_micro)
+    ts = int(datetime.now(timezone.utc).timestamp())
+
+    conn = sqlite3.connect(db_path or _get_sqlite_path())
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO impact_allocations (
+                evidence_id, scenario, total_micro_ccd,
+                sensors_micro_ccd, reforestation_micro_ccd, reserve_micro_ccd,
+                sensors_bps, reforestation_bps, reserve_bps,
+                impact_tx_hash, art12_log_hash, art12_register_data_tx_hash,
+                reward_tx_hash, evidence_tx_hash, policy_hash, timestamp
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                evidence_id,
+                scenario,
+                total_micro_ccd,
+                sensors_micro,
+                reforestation_micro,
+                reserve_micro,
+                sensors_bps,
+                reforestation_bps,
+                reserve_bps,
+                impact_tx_hash,
+                art12_log_hash,
+                art12_register_data_tx_hash,
+                reward_tx_hash,
+                evidence_tx_hash,
+                policy_hash,
+                ts,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "evidence_id": evidence_id,
+        "scenario": scenario,
+        "total_micro_ccd": total_micro_ccd,
+        "sensors_micro_ccd": sensors_micro,
+        "reforestation_micro_ccd": reforestation_micro,
+        "reserve_micro_ccd": reserve_micro,
+        "sensors_bps": sensors_bps,
+        "reforestation_bps": reforestation_bps,
+        "reserve_bps": reserve_bps,
+        "impact_tx_hash": impact_tx_hash,
+        "art12_log_hash": art12_log_hash,
+        "art12_register_data_tx_hash": art12_register_data_tx_hash,
+        "reward_tx_hash": reward_tx_hash,
+        "evidence_tx_hash": evidence_tx_hash,
+        "policy_hash": policy_hash,
+        "timestamp": ts,
+    }
+
+
 def _build_agent_card(cfg: VeraConfig) -> Dict[str, Any]:
     """Construye la Agent Card CIS-8004 / EIP-8004 desde configuración y entorno."""
     public_url = os.environ.get("VERA_AGENT_PUBLIC_URL", "http://localhost:8086").rstrip("/")
@@ -323,6 +441,7 @@ def _build_agent_card(cfg: VeraConfig) -> Dict[str, Any]:
                             "cis8": f"ccd:{cfg.concordium_network}:{cis8_index}.{cis8_subindex}",
                             "evidenceRegistry": f"ccd:{cfg.concordium_network}:{cfg.evidence_registry_index}.{cfg.evidence_registry_subindex}",
                             "rewardPool": f"ccd:{cfg.concordium_network}:{cfg.reward_pool_index}.{cfg.reward_pool_subindex}",
+                            "impactTreasury": f"ccd:{cfg.concordium_network}:{_env_int('CONCORDIUM_IMPACT_TREASURY_INDEX', 0)}.{_env_int('CONCORDIUM_IMPACT_TREASURY_SUBINDEX', 0)}",
                         },
                     },
                 }
@@ -440,6 +559,14 @@ def _evaluate_and_format_scenario(
     }
 
 
+class ImpactSplitRequest(BaseModel):
+    """Distribución en puntos básicos (suma = 10000) para la Bóveda de Impacto Autónoma."""
+
+    sensors_bps: int = 5000
+    reforestation_bps: int = 3000
+    reserve_bps: int = 2000
+
+
 class SettleRequest(BaseModel):
     """Cuerpo de solicitud para liquidación determinista de incentivos."""
 
@@ -451,6 +578,7 @@ class SettleRequest(BaseModel):
     blocked: bool = False
     replay: bool = False
     idempotency_key: Optional[str] = None
+    impact_split: Optional[ImpactSplitRequest] = None
 
 
 app = FastAPI(
@@ -520,6 +648,14 @@ async def get_status() -> Dict[str, Any]:
             "reward_pool": {
                 "index": cfg.reward_pool_index,
                 "subindex": cfg.reward_pool_subindex,
+            },
+            "business_reward_pool": {
+                "index": _env_int("CONCORDIUM_BUSINESS_REWARD_POOL_INDEX", cfg.reward_pool_index),
+                "subindex": _env_int("CONCORDIUM_BUSINESS_REWARD_POOL_SUBINDEX", cfg.reward_pool_subindex),
+            },
+            "impact_treasury": {
+                "index": _env_int("CONCORDIUM_IMPACT_TREASURY_INDEX", 0),
+                "subindex": _env_int("CONCORDIUM_IMPACT_TREASURY_SUBINDEX", 0),
             },
         },
         "policy_hashes": {
@@ -629,8 +765,45 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
         record_in_graph=False,
     )
 
+    # Validar reparto de impacto (suma = 10000 bps = 100%)
+    split_req = payload.impact_split or ImpactSplitRequest()
+    if (
+        split_req.sensors_bps < 0
+        or split_req.reforestation_bps < 0
+        or split_req.reserve_bps < 0
+        or (split_req.sensors_bps + split_req.reforestation_bps + split_req.reserve_bps) != 10_000
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="impact_split basis points must be non-negative and sum to 10000",
+        )
+    impact_split_dict = {
+        "sensors_bps": split_req.sensors_bps,
+        "reforestation_bps": split_req.reforestation_bps,
+        "reserve_bps": split_req.reserve_bps,
+    }
+
+    # Calcular hash canónico de registro EU AI Act Art. 12 antes de anclar on-chain
+    art12_log_hash = sha256_hex(
+        {
+            "standard": "EU-AI-ACT-ART-12",
+            "agent_id": cfg.agent_id,
+            "scenario": payload.scenario,
+            "evidence_id": evidence_id,
+            "evidence_root": pre_result.evidence_root,
+            "policy_hash": pre_result.policy_hash,
+            "policy_version": cfg.policy_version,
+            "status": str(pre_result.status),
+            "payout_eligible": pre_result.payout_eligible,
+            "impact_split": impact_split_dict,
+        }
+    )
+
     tx_hash: Optional[str] = None
     evidence_tx_hash: Optional[str] = None
+    art12_register_data_tx_hash: Optional[str] = None
+    impact_tx_hash: Optional[str] = None
+    impact_allocation_record: Optional[Dict[str, Any]] = None
     settlement_mode = "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated"
     settled = False
     if pre_result.payout_eligible:
@@ -646,7 +819,9 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
                 if payload.scenario == "business"
                 else cfg.reward_pool_subindex
             )
-            tx_hash, evidence_tx_hash = _submit_onchain_settlement(
+            impact_treasury_idx = _env_int("CONCORDIUM_IMPACT_TREASURY_INDEX", 0)
+            impact_treasury_sub = _env_int("CONCORDIUM_IMPACT_TREASURY_SUBINDEX", 0)
+            onchain_res = _submit_onchain_settlement(
                 evidence_id=evidence_id,
                 evidence_root=pre_result.evidence_root,
                 policy_hash=pre_result.policy_hash,
@@ -657,7 +832,15 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
                 calibration_hours=cfg.max_calibration_age_hours,
                 reward_pool_index=target_pool_index,
                 reward_pool_subindex=target_pool_subindex,
+                art12_log_hash=art12_log_hash,
+                impact_split=impact_split_dict,
+                impact_treasury_index=impact_treasury_idx if impact_treasury_idx > 0 else None,
+                impact_treasury_subindex=impact_treasury_sub,
             )
+            tx_hash = onchain_res["tx_hash"]
+            evidence_tx_hash = onchain_res["evidence_tx_hash"]
+            art12_register_data_tx_hash = onchain_res["art12_register_data_tx_hash"]
+            impact_tx_hash = onchain_res["impact_tx_hash"]
         else:
             tx_hash = sha256_hex(
                 {
@@ -668,6 +851,8 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
                     "amount_micro_ccd": reward_amount,
                 }
             )
+            art12_register_data_tx_hash = sha256_hex({"art12_register_data": art12_log_hash})
+            impact_tx_hash = sha256_hex({"impact_allocation": evidence_id, "split": impact_split_dict})
         _save_settlement_in_db(
             evidence_id=evidence_id,
             settlement_status="SETTLED",
@@ -675,6 +860,20 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
             recipient=cfg.concordium_agent_account,
             amount_micro_ccd=reward_amount,
             tx_hash=tx_hash,
+        )
+        impact_allocation_record = _save_impact_allocation_in_db(
+            evidence_id=evidence_id,
+            scenario=payload.scenario,
+            total_micro_ccd=reward_amount,
+            sensors_bps=split_req.sensors_bps,
+            reforestation_bps=split_req.reforestation_bps,
+            reserve_bps=split_req.reserve_bps,
+            impact_tx_hash=impact_tx_hash,
+            art12_log_hash=art12_log_hash,
+            art12_register_data_tx_hash=art12_register_data_tx_hash,
+            reward_tx_hash=tx_hash,
+            evidence_tx_hash=evidence_tx_hash,
+            policy_hash=pre_result.policy_hash,
         )
         settled = True
 
@@ -696,12 +895,16 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
         "evaluation": evaluation,
         "report": formatted["report"],
         "lineage": formatted["lineage"],
+        "art12_log_hash": art12_log_hash,
     }
     if settled:
         response_payload.update(
             {
                 "tx_hash": tx_hash,
                 "evidence_tx_hash": evidence_tx_hash,
+                "art12_register_data_tx_hash": art12_register_data_tx_hash,
+                "impact_tx_hash": impact_tx_hash,
+                "impact_allocation": impact_allocation_record,
                 "amount_micro_ccd": reward_amount,
                 "recipient": cfg.concordium_agent_account,
                 "reason": evaluation["reason"],
@@ -711,6 +914,182 @@ async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
         response_payload["reason"] = evaluation["reason"]
 
     return response_payload
+
+
+@app.get("/api/impact-treasury")
+async def get_impact_treasury() -> Dict[str, Any]:
+    """Devuelve el estado de la Bóveda de Impacto Autónoma (Bounded Spends) y saldos por causa."""
+    init_db()
+    explorer_base = os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io").rstrip("/")
+    treasury_idx = _env_int("CONCORDIUM_IMPACT_TREASURY_INDEX", 0)
+    treasury_sub = _env_int("CONCORDIUM_IMPACT_TREASURY_SUBINDEX", 0)
+
+    conn = sqlite3.connect(_get_sqlite_path())
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                COUNT(1) AS allocation_count,
+                COALESCE(SUM(total_micro_ccd), 0) AS total_micro_ccd,
+                COALESCE(SUM(sensors_micro_ccd), 0) AS sensors_micro_ccd,
+                COALESCE(SUM(reforestation_micro_ccd), 0) AS reforestation_micro_ccd,
+                COALESCE(SUM(reserve_micro_ccd), 0) AS reserve_micro_ccd
+            FROM impact_allocations
+            """
+        )
+        agg = dict(cursor.fetchone())
+        cursor.execute(
+            """
+            SELECT evidence_id, scenario, total_micro_ccd,
+                   sensors_micro_ccd, reforestation_micro_ccd, reserve_micro_ccd,
+                   sensors_bps, reforestation_bps, reserve_bps,
+                   impact_tx_hash, art12_log_hash, art12_register_data_tx_hash,
+                   reward_tx_hash, evidence_tx_hash, policy_hash, timestamp
+            FROM impact_allocations
+            ORDER BY id DESC
+            LIMIT 20
+            """
+        )
+        recent = [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
+
+    return {
+        "contract": {
+            "index": treasury_idx,
+            "subindex": treasury_sub,
+            "ccdscan_url": (
+                f"{explorer_base}/?dcount=1&dentity=contract"
+                f"&dcontractAddressIndex={treasury_idx}&dcontractAddressSubIndex={treasury_sub}"
+                if treasury_idx > 0
+                else None
+            ),
+        },
+        "bounded_spend_policy": {
+            "max_single_allocation_ccd": _env_int("VERA_IMPACT_MAX_SINGLE_CCD", 25),
+            "total_budget_cap_ccd": _env_int("VERA_IMPACT_TOTAL_CAP_CCD", 500),
+            "whitelisted_causes_only": True,
+            "zero_wallet_user_ux": True,
+            "roadmap_alignment": "Compatible with Concordium Protocol-Level Locks (2027)",
+        },
+        "totals": {
+            "allocation_count": int(agg["allocation_count"]),
+            "total_micro_ccd": int(agg["total_micro_ccd"]),
+            "total_ccd": round(int(agg["total_micro_ccd"]) / 1_000_000, 6),
+        },
+        "causes": [
+            {
+                "cause_id": 0,
+                "slug": "community_sensors",
+                "name_en": "Community Air Sensors (Schools)",
+                "name_es": "Sensores de Aire Comunitarios (Escuelas)",
+                "description_en": "Funds ESP8266 + MQ-135 kits for public schools and local neighborhoods.",
+                "description_es": "Financia kits ESP8266 + MQ-135 para colegios públicos y barrios locales.",
+                "total_micro_ccd": int(agg["sensors_micro_ccd"]),
+                "total_ccd": round(int(agg["sensors_micro_ccd"]) / 1_000_000, 6),
+                "active": True,
+            },
+            {
+                "cause_id": 1,
+                "slug": "verified_reforestation",
+                "name_en": "Verified Local Reforestation",
+                "name_es": "Reforestación Local Verificada",
+                "description_en": "Traceable on-chain micro-grants for native tree planting & watershed care.",
+                "description_es": "Micro-aportes trazables on-chain para siembra nativa y cuidado de cuencas.",
+                "total_micro_ccd": int(agg["reforestation_micro_ccd"]),
+                "total_ccd": round(int(agg["reforestation_micro_ccd"]) / 1_000_000, 6),
+                "active": True,
+            },
+            {
+                "cause_id": 2,
+                "slug": "agent_reserve",
+                "name_en": "Personal Agent Reserve (x402 / Rebates)",
+                "name_es": "Reserva del Agente Personal (x402 / Bonos)",
+                "description_en": "Autonomous balance your personal agent can spend on verified x402 services or eco-rebates.",
+                "description_es": "Saldo autónomo que tu agente puede gastar en servicios x402 verificados o bonos verdes.",
+                "total_micro_ccd": int(agg["reserve_micro_ccd"]),
+                "total_ccd": round(int(agg["reserve_micro_ccd"]) / 1_000_000, 6),
+                "active": True,
+            },
+        ],
+        "recent_allocations": recent,
+    }
+
+
+@app.get("/api/compliance/eu-ai-act-art12/{evidence_id}")
+async def get_eu_ai_act_art12_record(evidence_id: str) -> Dict[str, Any]:
+    """Genera el expediente estructurado de cumplimiento EU AI Act Artículo 12 (Record-Keeping)."""
+    init_db()
+    cfg = VeraConfig.from_env()
+    card = _build_agent_card(cfg)
+    public_url = os.environ.get("VERA_AGENT_PUBLIC_URL", "http://localhost:8086").rstrip("/")
+    explorer_base = os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io").rstrip("/")
+    treasury_idx = _env_int("CONCORDIUM_IMPACT_TREASURY_INDEX", 0)
+    treasury_sub = _env_int("CONCORDIUM_IMPACT_TREASURY_SUBINDEX", 0)
+
+    conn = sqlite3.connect(_get_sqlite_path())
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        if evidence_id == "latest":
+            cursor.execute("SELECT * FROM impact_allocations ORDER BY id DESC LIMIT 1")
+        else:
+            cursor.execute("SELECT * FROM impact_allocations WHERE evidence_id = ? LIMIT 1", (evidence_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    record = dict(row) if row else None
+
+    def _tx_url(tx_h: Optional[str]) -> Optional[str]:
+        if not tx_h:
+            return None
+        return f"{explorer_base}/?dcount=1&dentity=transaction&dhash={tx_h}"
+
+    return {
+        "standard": "Regulation (EU) 2024/1689 — EU AI Act Article 12 (Record-Keeping)",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "record_found": record is not None,
+        "agent_accountability": {
+            "agent_id": cfg.agent_id,
+            "agent_display_name": cfg.agent_display_name,
+            "network": cfg.concordium_network,
+            "concordium_account": cfg.concordium_agent_account,
+            "agent_card_url": f"{public_url}/.well-known/agent-card.json",
+            "agent_card_sha256": _agent_card_sha256(card),
+            "lawful_owner_route": (
+                "Identity verified via Concordium ID / CIS-8004 Agent Registry. "
+                "Personal data remains off-chain via Zero-Knowledge Proofs, with lawful "
+                "accountability disclosure resolvable through Concordium Privacy Guardians."
+            ),
+        },
+        "deterministic_vs_ai_boundary": {
+            "policy_version": cfg.policy_version,
+            "policy_hash": record["policy_hash"] if record else None,
+            "deterministic_policy_engine_controls_payout": True,
+            "llm_has_payout_authority": False,
+            "audit_note": (
+                "All eligibility decisions and CCD transfers are governed strictly by "
+                "deterministic rules and on-chain Rust/Wasm contract invariants."
+            ),
+        },
+        "record": record,
+        "onchain_audit_trail": {
+            "evidence_registry_contract": f"<{cfg.evidence_registry_index}, {cfg.evidence_registry_subindex}>",
+            "impact_treasury_contract": f"<{treasury_idx}, {treasury_sub}>" if treasury_idx > 0 else None,
+            "evidence_tx_hash": record["evidence_tx_hash"] if record else None,
+            "evidence_tx_url": _tx_url(record["evidence_tx_hash"]) if record else None,
+            "reward_tx_hash": record["reward_tx_hash"] if record else None,
+            "reward_tx_url": _tx_url(record["reward_tx_hash"]) if record else None,
+            "art12_log_hash": record["art12_log_hash"] if record else None,
+            "art12_register_data_tx_hash": record["art12_register_data_tx_hash"] if record else None,
+            "art12_register_data_tx_url": _tx_url(record["art12_register_data_tx_hash"]) if record else None,
+            "impact_tx_hash": record["impact_tx_hash"] if record else None,
+            "impact_tx_url": _tx_url(record["impact_tx_hash"]) if record else None,
+        },
+    }
 
 
 @app.post("/api/telemetry")
