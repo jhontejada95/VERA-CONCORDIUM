@@ -270,3 +270,32 @@ Los dos validadores de la skill (`validate-findings.cjs`: 8 registros; `validate
 | 6 | Errores genéricos en el 502 y error fijo en `loadAccountSignerFromEnv` (evita filtrar rutas y fragmentos de clave). | §5 | 1 h | No |
 | 7 | Separar la cuenta admin fría de la cuenta caliente del agente, aprovechando el redeploy de los puntos 4 y 5. | §5 | Junto al redeploy | Sí |
 | 8 | Resto de la §5, empezando por `.dockerignore`, `.gitignore` (`env.h`), pins de pip, validación de `date` del cron y precisión GPS. | §5 | 0,5 día | No |
+
+---
+
+## 8. Re-auditoría `run-3` (2026-12-02, sobre `master@8525f64`)
+
+Re-verificación técnica completa ejecutada en local sobre el árbol fusionado `master@8525f64` (sin tráfico a servicios desplegados y sin leer `.env`).
+
+### Estado final de hallazgos de `run-2`
+
+| ID | Severidad original | Estado en `run-3` | Evidencia reproducible en `master@8525f64` |
+|---|---|---|---|
+| **C1** | Media | **Cerrado** | `_run_bridge()` ejecuta el puente en `run_in_threadpool` detrás de `asyncio.Semaphore` (429 + `Retry-After` en público; espera en cron). Verificado por `test_bridge_call_does_not_block_event_loop` y `test_bridge_semaphore_returns_429_when_busy`. |
+| **C2** | Baja | **Cerrado** | `client.ts` lanza `TransactionRejectedError` ante `transactionType === 'failed'`; los pasos opcionales reportan `art12_status` / `impact_status` y no persisten hashes fallidos; `idempotency_key` normalizada. Verificado por `concordium-bridge` `test:failures` (**10/10 OK**) y `test_live_optional_step_failures_are_not_counted_as_allocations`. |
+| **C3** | Baja | **Cerrado** | `impact_treasury` v2 añade `withdraw` solo admin (CEI + `invoke_transfer`), `set_agent` y `upgrade`. Bytecode `impact_treasury_v2.wasm.v1` verificado: importa `invoke` y exporta `impact_treasury.withdraw`, `impact_treasury.upgrade` e `impact_treasury.set_agent`. `cargo concordium test`: **6/6 OK**. Redesplegado con admin frío en `<13204, 0>`; instancia previa `<13197, 0>` retirada. |
+| **N1** | Pendiente | **Cerrado** | Propietario confirmó `API_AUTH_TOKEN` aleatorio en Render y cron-job.org; `main.py` falla cerrado (`503`) si falta o coincide con el placeholder público. Verificado por `test_n1_fail_closed_api_and_cron_tokens`. |
+| **N2** | Pendiente | **Cerrado** | Lectura `get_pool_info` confirmó `evidence_registry = Some(<13192, 0>)`; `reward_pool` v2 valida `view.creator ∈ {admin, settler}` (`EvidenceCreatorMismatch`) + `checked_add` (`cargo concordium test`: **5/5 OK**), redesplegado con admin frío en `<13205, 0>` y `<13206, 0>`. Cron soporta IDs HMAC no predecibles (`VERA_CRON_ID_SECRET`). |
+
+### Endurecimiento adicional (§5) verificado en `run-3`
+- **Separación de roles (TODO-4):** contratos v2 desplegados desde cuenta admin fría (`3Gm9...yAtm`) con delegación `set_agent` / `set_settler` a la cuenta caliente (`3qvv...xZWN`); validación `init_evidence_registry` en `deployTestnet.ts`.
+- **Protección opcional en modo live (TODO-5):** `VERA_LIVE_REQUIRE_OPERATOR_TOKEN` (default `false` para la demo; `401`/`503` cuando se activa en live).
+- **Cadena de suministro y cabeceras (TODO-6):** `Dockerfile` fijado a `python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`, `pyproject.toml` alineado con `requirements.txt`, cabeceras CSP/HSTS/`X-Content-Type-Options`/`Referrer-Policy`/`Permissions-Policy` en `frontend/vercel.json`.
+- **x402 y MCP (TODO-7):** `X-PAYMENT` ligado a `scenario` e importe mínimo + firma opcional `HMAC-SHA256` (`VERA_X402_SIGNING_SECRET`); MCP `/api/mcp/verify-agent` rechaza `agent_id` externos arbitrarios.
+
+### Resumen de baterías en `run-3`
+- **Rust (`cargo concordium test`):** `evidence_registry` **4/4**, `reward_pool` **5/5**, `impact_treasury` **6/6** (15/15 OK).
+- **Python (`unittest`):** **34/34 OK** (incluye paridad byte a byte Python ↔ Node).
+- **`concordium-bridge`:** `build`, `typecheck`, `test:vectors` y `test:failures` (**10/10 OK**).
+- **Frontend:** `typecheck`, `build` y `validate:all` (**11/11 componentes válidos**).
+- **Alcance excluido explícitamente:** el firmware físico ESP8266 (`hardware_files/co2GpsSensor/`) queda fuera de alcance operativo durante el hackathon (dispositivo no conectado en vivo a Render; ya clasificado como candidato rechazado en `run-1`/`run-2`). Queda abierto para una verificación opcional posterior con la skill multi-agente original (`~/security-audit-skill/`) si el equipo desea regenerar `findings.json`.
