@@ -25,7 +25,7 @@ VERA is an accountable environmental AI agent built natively on **Concordium Lay
 | **Live EU AI Act Art. 12 `RegisterData` Tx** | [`c6ae39af...b55d88`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=c6ae39af4e6627fb0732a878413badf3a736056948abc55b7dbc570bdab55d88) |
 | **Live `impact_treasury` Allocation Tx** | [`a2b0c55f...47ec`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=a2b0c55f1e63b8766f72abf23de57847ee6885b67a79c6e1e42d9ca6846547ec) |
 | **Live `x402` `TransferWithMemo` Tx (0.1 CCD)** | [`c3ccf5ce...a531e4`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=c3ccf5ced9c06894d37f07aaf3c21c4fd11efd6969eadc810c569715a5a531e4) |
-| **Demo Video (2:45 · 1080p)** | [Watch on YouTube](https://youtu.be/7gYQBHaogzY) |
+| **Demo Video (v2 · 1080p)** | [Watch on YouTube](https://youtu.be/x1gKsOQ_LAk) |
 | **Presentation Deck** | [VERA Pitch Deck (PDF)](https://vera-concordium.vercel.app/VERA-Pitch-Deck.pdf) · `/deck` |
 
 ---
