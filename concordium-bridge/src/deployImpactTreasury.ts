@@ -21,6 +21,7 @@ import {
   loadConcordiumConfig,
   requireEnv,
   signAndSendTransaction,
+  TransactionRejectedError,
 } from './client.js';
 
 function writeU64LE(value: bigint): Buffer {
@@ -96,16 +97,17 @@ async function main() {
     },
     payload: deployPayload,
   };
-  const deployResult = await signAndSendTransaction(client, deployTx, loaded.signer, true);
-  const deployTxHash = deployResult.transactionHash.toString();
-  const rawDeploySummary = deployResult.summary as unknown as Record<string, unknown> | undefined;
-  const deploySummary =
-    (rawDeploySummary?.summary as Record<string, unknown> | undefined) ?? rawDeploySummary;
-  if (deploySummary && deploySummary.transactionType === 'failed') {
-    const rejectReason = deploySummary.rejectReason as Record<string, unknown> | undefined;
-    if (rejectReason?.tag !== 'ModuleHashAlreadyExists') {
-      throw new Error(`DeployModule failed (${deployTxHash}): ${JSON.stringify(rejectReason)}`);
+  // signAndSendTransaction lanza TransactionRejectedError si la tx finaliza como 'failed'.
+  // Un módulo ya desplegado (ModuleHashAlreadyExists) no es un error para este script.
+  let deployTxHash: string;
+  try {
+    const deployResult = await signAndSendTransaction(client, deployTx, loaded.signer, true);
+    deployTxHash = deployResult.transactionHash.toString();
+  } catch (err) {
+    if (!(err instanceof TransactionRejectedError) || err.rejectTag !== 'ModuleHashAlreadyExists') {
+      throw err;
     }
+    deployTxHash = err.transactionHash;
   }
   console.log(`  ModuleRef: ${moduleRef.moduleRef}`);
   console.log(`  TxHash:    ${deployTxHash}`);

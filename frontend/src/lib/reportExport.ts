@@ -7,17 +7,9 @@ import {
   STATUS_COPY,
   zoneLabel,
 } from '@/data/vocabulary';
-import { contractLabel, fmt, num, shortHash } from '@/lib/format';
+import { contractLabel, escapeHtml, fmt, fmtHtml, num, openPrintWindow, shortHash } from '@/lib/format';
 import type { Lang } from '@/lib/i18n';
 import type { AgentStatusResponse, ScenarioResponse } from '@/types/vera';
-
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
 
 export function buildLocalizedMarkdown(data: ScenarioResponse, lang: Lang): string {
   if (lang === 'es') return data.report_markdown;
@@ -142,9 +134,6 @@ export function openPrintableBusinessPdf(
   lang: Lang,
   status: AgentStatusResponse | null,
 ): void {
-  const win = window.open('', '_blank', 'width=980,height=1120');
-  if (!win) return;
-
   const isEn = lang === 'en';
   const { report, evaluation, zones } = data;
   const orgName = String(data.metadata.org_name ?? (isEn ? 'Sustainable Demo Enterprise' : 'Empresa Demo Sostenible'));
@@ -173,12 +162,12 @@ export function openPrintableBusinessPdf(
       (z) => `
       <tr>
         <td><strong>${escapeHtml(zoneLabel(z.zone_name, lang))}</strong></td>
-        <td class="num">${fmt(z.kwh, 0)}</td>
-        <td class="num muted">${fmt(z.baseline_kwh, 0)}</td>
-        <td class="num">${fmt(z.scope2_emissions_kg, 2)}</td>
-        <td class="num">${fmt(z.units_produced, 0)}</td>
-        <td class="num">${fmt(z.intensity_kg_per_unit, 4)}</td>
-        <td class="num" style="color:${z.reduction_pct >= 0 ? '#059669' : '#DC2626'};font-weight:600">${z.reduction_pct >= 0 ? '−' : '+'}${fmt(Math.abs(z.reduction_pct), 1)}%</td>
+        <td class="num">${fmtHtml(z.kwh, 0)}</td>
+        <td class="num muted">${fmtHtml(z.baseline_kwh, 0)}</td>
+        <td class="num">${fmtHtml(z.scope2_emissions_kg, 2)}</td>
+        <td class="num">${fmtHtml(z.units_produced, 0)}</td>
+        <td class="num">${fmtHtml(z.intensity_kg_per_unit, 4)}</td>
+        <td class="num" style="color:${z.reduction_pct >= 0 ? '#059669' : '#DC2626'};font-weight:600">${z.reduction_pct >= 0 ? '−' : '+'}${fmtHtml(Math.abs(z.reduction_pct), 1)}%</td>
         <td>${escapeHtml(mitigationLabel(z.mitigation_action, lang))}</td>
       </tr>`,
     )
@@ -203,7 +192,7 @@ export function openPrintableBusinessPdf(
   const poolAddr = contractLabel(status?.contracts.reward_pool);
 
   const html = `<!doctype html>
-<html lang="${lang}">
+<html lang="${isEn ? 'en' : 'es'}">
 <head>
 <meta charset="utf-8" />
 <title>VERA — ${escapeHtml(report.report_id)}</title>
@@ -270,23 +259,23 @@ export function openPrintableBusinessPdf(
   <div class="kpis">
     <div class="kpi">
       <div class="kpi-label">${isEn ? 'Total Electricity' : 'Energía Total'}</div>
-      <div class="kpi-val">${fmt(totalKwh, 0)} kWh</div>
-      <div class="kpi-sub">${isEn ? 'Baseline' : 'Línea base'}: ${fmt(totalBaseKwh, 0)} kWh</div>
+      <div class="kpi-val">${fmtHtml(totalKwh, 0)} kWh</div>
+      <div class="kpi-sub">${isEn ? 'Baseline' : 'Línea base'}: ${fmtHtml(totalBaseKwh, 0)} kWh</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">${isEn ? 'Scope 2 Emissions' : 'Emisiones Scope 2'}</div>
-      <div class="kpi-val">${fmt(totalScope2, 1)} kg</div>
+      <div class="kpi-val">${fmtHtml(totalScope2, 1)} kg</div>
       <div class="kpi-sub">CO₂e (${isEn ? 'estimated' : 'estimado'})</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">${isEn ? 'Carbon Intensity' : 'Intensidad'}</div>
-      <div class="kpi-val">${intensity !== null ? fmt(intensity, 3) : '—'}</div>
+      <div class="kpi-val">${intensity !== null ? fmtHtml(intensity, 3) : '—'}</div>
       <div class="kpi-sub">kg CO₂e / ${isEn ? 'unit' : 'unidad'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">${isEn ? 'Reduction vs Base' : 'Reducción vs Base'}</div>
-      <div class="kpi-val" style="color:${(reduction ?? 0) >= 0 ? '#059669' : '#DC2626'}">${reduction !== null ? `${fmt(reduction, 1)}%` : '—'}</div>
-      <div class="kpi-sub">${passedCount}/${evaluation.checks.length} ${isEn ? 'rules passed' : 'reglas OK'}</div>
+      <div class="kpi-val" style="color:${(reduction ?? 0) >= 0 ? '#059669' : '#DC2626'}">${reduction !== null ? `${fmtHtml(reduction, 1)}%` : '—'}</div>
+      <div class="kpi-sub">${fmtHtml(passedCount, 0)}/${fmtHtml(evaluation.checks.length, 0)} ${isEn ? 'rules passed' : 'reglas OK'}</div>
     </div>
   </div>
 
@@ -341,7 +330,5 @@ export function openPrintableBusinessPdf(
 </body>
 </html>`;
 
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
+  openPrintWindow(html, 'width=980,height=1120');
 }

@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { useState } from 'react';
 import { Dialog } from '@/components/shared/Dialog';
 import { getEuAiActArt12 } from '@/lib/api';
+import { escapeHtml, openPrintWindow } from '@/lib/format';
 import { useI18n } from '@/lib/i18n';
 import type { AgentStatusResponse, ImpactSplit, ImpactTreasuryResponse, SettlementResponse } from '@/types/vera';
 
@@ -59,14 +60,6 @@ function shortHash(hash?: string | null): string {
   return `${hash.slice(0, 8)}…${hash.slice(-6)}`;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
 function buildArt12Markdown(bundle: Record<string, unknown>, isEs: boolean): string {
   const acc = (bundle.agent_accountability ?? {}) as Record<string, unknown>;
   const bound = (bundle.deterministic_vs_ai_boundary ?? {}) as Record<string, unknown>;
@@ -103,9 +96,6 @@ function openArt12PrintablePdf(bundle: Record<string, unknown>, isEs: boolean): 
   const acc = (bundle.agent_accountability ?? {}) as Record<string, unknown>;
   const bound = (bundle.deterministic_vs_ai_boundary ?? {}) as Record<string, unknown>;
   const trail = (bundle.onchain_audit_trail ?? {}) as Record<string, unknown>;
-  const win = window.open('', '_blank', 'noopener,noreferrer');
-  if (!win) return;
-
   const html = `<!doctype html>
 <html lang="${isEs ? 'es' : 'en'}">
 <head>
@@ -158,9 +148,7 @@ function openArt12PrintablePdf(bundle: Record<string, unknown>, isEs: boolean): 
 </body>
 </html>`;
 
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
+  openPrintWindow(html);
 }
 
 export interface ImpactVaultPanelProps {

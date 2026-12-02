@@ -15,6 +15,22 @@ export function fmt(value: unknown, digits = 2): string {
   return String(value);
 }
 
+/* ───────── HTML escaping (para documentos generados como texto HTML) ───────── */
+
+export function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/** `fmt()` escapado para interpolarlo dentro de una plantilla HTML. */
+export function fmtHtml(value: unknown, digits = 2): string {
+  return escapeHtml(fmt(value, digits));
+}
+
 export function num(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -80,6 +96,23 @@ export function downloadText(filename: string, content: string, mime: string): v
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+/**
+ * Abre una ventana de impresión con un documento HTML ya escapado.
+ *
+ * No se usa `noopener` en `window.open`: con esa feature el navegador devuelve
+ * `null` y no se puede escribir el documento. En su lugar se corta el vínculo
+ * con la ventana de origen (`opener = null`) antes de escribir el contenido.
+ */
+export function openPrintWindow(html: string, features?: string): boolean {
+  const win = window.open('', '_blank', features);
+  if (!win) return false;
+  win.opener = null;
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  return true;
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

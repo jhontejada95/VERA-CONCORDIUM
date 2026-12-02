@@ -1,4 +1,8 @@
 # VERA Backend + Concordium Bridge (Hugging Face Spaces / Render compatible)
+# PENDIENTE (requiere red): fijar la base por digest para builds reproducibles, p. ej.
+#   FROM python:3.11-slim@sha256:<digest>
+# obtenido con `docker buildx imagetools inspect python:3.11-slim`. Actualizar el
+# digest de forma explícita (Renovate/Dependabot) para seguir recibiendo parches.
 FROM python:3.11-slim
 
 # Install Node.js 22 for concordium-bridge (@concordium/web-sdk)
@@ -14,14 +18,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m -u 1000 verauser
 WORKDIR /app
 
-# Install Python dependencies
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir fastapi uvicorn python-dotenv httpx
+# Install Python dependencies (versiones exactas, cierre transitivo completo)
+COPY pyproject.toml requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Install & build concordium-bridge (TypeScript -> dist/)
 COPY concordium-bridge/package.json concordium-bridge/package-lock.json ./concordium-bridge/
-RUN cd concordium-bridge && npm ci
+# --ignore-scripts: ninguna dependencia necesita install scripts para `tsc` ni en
+# runtime (esbuild/tsx solo se usan en dev; fsevents es de macOS; el postinstall
+# de protobufjs solo emite avisos de versión).
+RUN cd concordium-bridge && npm ci --ignore-scripts
 COPY concordium-bridge ./concordium-bridge
 RUN cd concordium-bridge && npm run build
 

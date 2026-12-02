@@ -1,0 +1,46 @@
+# Dependencias de runtime del backend VERA (main.py + vera_core), con versiones exactas.
+#
+# Origen: versiones instaladas en el entorno local donde pasa la suite de tests
+# (`python3 -m pip freeze`, sin red). Incluye el cierre transitivo completo para
+# que el build de Docker no resuelva versiones nuevas en cada despliegue.
+#
+# Compatibilidad con la imagen python:3.11-slim (revisado en los metadatos
+# `Requires-Python` instalados): el máximo exigido es >=3.11 (fastapi 0.165.0,
+# starlette 1.10.0, annotated-doc 0.0.7); el resto pide >=3.10 o menos. Con
+# Python 3.11 no aplica ningún marcador extra (exceptiongroup/typing_extensions
+# solo para <3.11), así que el cierre está completo para la imagen.
+#
+# PENDIENTE (requiere red):
+#   - Añadir hashes (`pip-compile --generate-hashes` o `pip hash`) e instalar con
+#     `pip install --require-hashes -r requirements.txt`.
+#   - pyproject.toml declara fastapi ^0.112.2 y uvicorn ^0.30.6 (caret 0.x =
+#     <0.113 / <0.31), que ya no coinciden con lo que se prueba ni con lo que el
+#     Dockerfile instalaba (siempre la última). Además fastapi 0.165 exige
+#     Python >=3.11, mientras pyproject.toml declara python ^3.10. Alinear
+#     pyproject.toml con estas versiones o validar el backend con las del caret.
+
+# Directas
+fastapi==0.165.0
+uvicorn==0.54.0
+python-dotenv==1.0.1
+httpx==0.28.1
+
+# Transitivas (fastapi)
+starlette==1.10.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+annotated-types==0.8.0
+annotated-doc==0.0.7
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+opentelemetry-api==1.45.2
+anyio==4.16.0
+idna==3.11
+
+# Transitivas (uvicorn)
+click==8.1.8
+h11==0.16.0
+
+# Transitivas (httpx)
+httpcore==1.0.9
+certifi==2026.1.4

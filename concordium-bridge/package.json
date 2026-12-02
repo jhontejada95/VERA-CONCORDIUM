@@ -9,7 +9,9 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test:vectors": "tsx src/test_vectors.ts",
-    "dev": "tsx src/test_vectors.ts"
+    "dev": "tsx src/test_vectors.ts",
+    "test:failures": "tsx src/test_settle_failures.ts",
+    "test": "npm run test:vectors && npm run test:failures"
   },
   "dependencies": {
     "@concordium/web-sdk": "^8.0.0",

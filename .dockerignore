@@ -3,19 +3,28 @@
 .venv
 __pycache__
 *.pyc
-.env
-.env.*
-*.export
-*.pem
-*.key
-keys/
-*.db
-*.sqlite
-*.sqlite3
+
+# Secretos y credenciales en cualquier nivel del contexto (no solo en la raíz)
+**/.env
+**/.env.*
+!**/.env.example
+**/keys/
+**/*.pem
+**/*.key
+**/*.export
+
+# Bases de datos locales
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+
 .local-instructions/
 frontend/
 contracts/
 hardware_files/
 tests/
-concordium-bridge/node_modules/
+docs/
+
+# Dependencias y artefactos de build: se instalan/compilan dentro de la imagen
+**/node_modules
 concordium-bridge/dist/
