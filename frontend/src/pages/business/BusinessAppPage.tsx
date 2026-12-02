@@ -7,9 +7,11 @@ import { AlertCircle, ArrowLeft, ScanSearch } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useState } from 'react';
 import { AgentCardDialog } from '@/components/shared/AgentCardDialog';
+import { AgentCommercePanel } from '@/components/shared/AgentCommercePanel';
 import { Dialog } from '@/components/shared/Dialog';
+import { ImpactVaultPanel } from '@/components/shared/ImpactVaultPanel';
 import { Markdown } from '@/components/shared/Markdown';
-import { useAgentCard, useAgentStatus, useScenarioConsole } from '@/hooks/useVera';
+import { useAgentCard, useAgentStatus, useImpactTreasury, useScenarioConsole } from '@/hooks/useVera';
 import { useViewMode } from '@/hooks/useViewMode';
 import { useCopy, useI18n } from '@/lib/i18n';
 import { buildLocalizedMarkdown, openPrintableBusinessPdf } from '@/lib/reportExport';
@@ -47,9 +49,17 @@ export function BusinessAppPage() {
   const [paper, setPaper] = useState(readPaper);
   const { status } = useAgentStatus();
   const agentCard = useAgentCard();
+  const treasury = useImpactTreasury();
   const sc = useScenarioConsole('business');
   const [view, setView] = useViewMode();
   const [reportOpen, setReportOpen] = useState(false);
+
+  useEffect(() => {
+    if (sc.settledAttempt) {
+      void treasury.reload();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sc.settledAttempt?.at]);
 
   useEffect(() => {
     try {
@@ -104,7 +114,18 @@ export function BusinessAppPage() {
 
               <KpiStrip copy={c.kpis} data={sc.data} executive />
 
+              <ImpactVaultPanel
+                theme="business"
+                treasury={treasury.data}
+                split={sc.impactSplit}
+                onChangeSplit={sc.setImpactSplit}
+                settledResult={sc.settledAttempt?.result ?? null}
+                status={status}
+              />
+
               <ZoneAnalytics copy={c.zones} data={sc.data} executive={c.exec} />
+
+              <AgentCommercePanel theme="business" scenario="business" />
             </motion.div>
           ) : (
             <motion.div key="audit" {...fade} className="space-y-5">
@@ -141,6 +162,15 @@ export function BusinessAppPage() {
                 onReplay={sc.replay}
               />
 
+              <ImpactVaultPanel
+                theme="business"
+                treasury={treasury.data}
+                split={sc.impactSplit}
+                onChangeSplit={sc.setImpactSplit}
+                settledResult={sc.settledAttempt?.result ?? null}
+                status={status}
+              />
+
               <KpiStrip copy={c.kpis} data={sc.data} />
 
               <ZoneAnalytics copy={c.zones} data={sc.data} />
@@ -150,6 +180,8 @@ export function BusinessAppPage() {
               <RuleMatrix copy={c.rules} checks={sc.data?.evaluation.checks ?? []} />
 
               <ReportStudio copy={c.report} data={sc.data} status={status} />
+
+              <AgentCommercePanel theme="business" scenario="business" />
             </motion.div>
           )}
         </AnimatePresence>

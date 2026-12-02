@@ -13,7 +13,13 @@ interface ConcordiumStackProps {
 type ContractKey = keyof AgentStatusResponse['contracts'];
 
 function isContractKey(key: string): key is ContractKey {
-  return key === 'cis8004' || key === 'cis8' || key === 'evidence_registry' || key === 'reward_pool';
+  return (
+    key === 'cis8004' ||
+    key === 'cis8' ||
+    key === 'evidence_registry' ||
+    key === 'reward_pool' ||
+    key === 'impact_treasury'
+  );
 }
 
 export function ConcordiumStack({ copy, status }: ConcordiumStackProps) {
@@ -35,7 +41,7 @@ export function ConcordiumStack({ copy, status }: ConcordiumStackProps) {
             {copy.rows.map((row, i) => {
               const ref = isContractKey(row.key) ? status?.contracts[row.key] : undefined;
               return (
-                <Reveal as="li" key={row.key} delay={i * 0.06} className="relative pl-10 sm:pl-14">
+                <Reveal as="li" key={`${row.key}-${i}`} delay={i * 0.06} className="relative pl-10 sm:pl-14">
                   <span className="absolute left-[5px] top-8 h-[13px] w-[13px] rotate-45 border border-acc bg-bg sm:left-[9px]" aria-hidden />
                   <div className="group grid gap-4 border border-line bg-surface/80 p-5 backdrop-blur transition-colors hover:border-line-strong sm:p-7 lg:grid-cols-[10rem_minmax(0,1fr)_minmax(0,1.4fr)_auto] lg:items-center lg:gap-8">
                     <div className="font-mono text-[11px] uppercase tracking-[0.18em] text-faint">

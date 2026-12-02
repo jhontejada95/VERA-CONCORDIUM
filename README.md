@@ -4,7 +4,7 @@
 
 VERA is an accountable environmental AI agent built natively on **Concordium Layer 1**. It transforms physical IoT telemetry (`ESP8266 + MQ-135 + GPS`) and declared enterprise operational datasets into **cryptographically traceable 7-level attestations**, **deterministic audit verdicts**, and **idempotent CCD incentive settlements** on Concordium Testnet.
 
-> **Core Thesis:** AI explains, diagnoses, and recommends. Deterministic rules (`PolicyEngine`) and Rust/Wasm smart contracts (`evidence_registry` + `reward_pool`) keep full control of the funds.
+> **Core Thesis:** AI explains, diagnoses, and recommends. Deterministic rules (`PolicyEngine`) and Rust/Wasm smart contracts (`evidence_registry` + `reward_pool` + `impact_treasury`) keep full control of the funds — while every audit record is anchored via Concordium's native `RegisterData` (EU AI Act Art. 12) and peer agents transact over `A2A`, `Agent Registry MCP` (5-check gate), and `x402` (`TransferWithMemo`).
 
 ---
 
@@ -15,12 +15,30 @@ VERA is an accountable environmental AI agent built natively on **Concordium Lay
 | **Live Web App (Vercel)** | https://vera-concordium.vercel.app/ (`/`, `/home`, `/business`) |
 | **Backend API (Render Docker)** | https://vera-concordium.onrender.com |
 | **Public CIS-8004 Agent Card** | https://vera-concordium.onrender.com/.well-known/agent-card.json |
-| **Concordium Agent Registry** | **`Agent #1598`** (`active`, `native`) · `ccd:4221332d34e1694168c2a0c0b3fd0f27/cis-2:JyP9V4HY61QTTw3BwMsqf` |
+| **A2A JSON-RPC 2.0 Endpoint** | `POST https://vera-concordium.onrender.com/a2a` |
+| **x402 Certified Audit Endpoint** | `GET https://vera-concordium.onrender.com/api/x402/certified-audit/business` (`HTTP 402`) |
+| **Concordium Agent Registry** | **`Agent #1598`** (`active`, `native`, Verified by Concordium) · `ccd:4221332d34e1694168c2a0c0b3fd0f27/cis-2:JyP9V4HY61QTTw3BwMsqf` |
 | **`evidence_registry` Contract** | **`<13192, 0>`** · [View on CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13192&dcontractAddressSubIndex=0) |
 | **`reward_pool` (VERA Home — 50 CCD)** | **`<13193, 0>`** · [View on CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13193&dcontractAddressSubIndex=0) |
 | **`reward_pool` (VERA Business — 50 CCD)** | **`<13194, 0>`** · [View on CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13194&dcontractAddressSubIndex=0) |
-| **Demo Video (≤ 3 min)** | *Coming soon* |
+| **`impact_treasury` (Bounded Spends)** | **`<13197, 0>`** · [View on CCDScan](https://testnet.ccdscan.io/?dcount=1&dentity=contract&dcontractAddressIndex=13197&dcontractAddressSubIndex=0) |
+| **Live EU AI Act Art. 12 `RegisterData` Tx** | [`c6ae39af...b55d88`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=c6ae39af4e6627fb0732a878413badf3a736056948abc55b7dbc570bdab55d88) |
+| **Live `impact_treasury` Allocation Tx** | [`a2b0c55f...47ec`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=a2b0c55f1e63b8766f72abf23de57847ee6885b67a79c6e1e42d9ca6846547ec) |
+| **Live `x402` `TransferWithMemo` Tx (0.1 CCD)** | [`c3ccf5ce...a531e4`](https://testnet.ccdscan.io/?dcount=1&dentity=transaction&dhash=c3ccf5ced9c06894d37f07aaf3c21c4fd11efd6969eadc810c569715a5a531e4) |
+| **Demo Video (2:45 · 1080p)** | [Watch on YouTube](https://youtu.be/7gYQBHaogzY) |
 | **Presentation Deck** | [VERA Pitch Deck (PDF)](https://vera-concordium.vercel.app/VERA-Pitch-Deck.pdf) · `/deck` |
+
+---
+
+## Concordium Trusted Agents Stack (All 6 Workshops Integrated)
+
+- **Workshop 1 & 2 — Verified Identity & CIS-8004 Agent Registry:** Live as **`Agent #1598`** (*Verified by Concordium* badge) with privacy-preserving ZK identity in daily operation and lawful accountability via Concordium Privacy Guardians.
+- **Workshop 3 — Agent Commerce (`x402` + `TransferWithMemo` Auditable Log):** `GET /api/x402/certified-audit/{scenario}` returns `HTTP 402 Payment Required` (0.1 CCD); verified peer agents pay via Concordium `TransferWithMemo` (`VERA-X402-AUDIT:...`) to unlock signed ESG audit certificates.
+- **Workshop 4 — Inside the Rails & the Law (Bounded Spends + EU AI Act Art. 12):**
+  - Every settlement anchors the canonical 32-byte SHA-256 EU AI Act Article 12 log hash via Concordium's native **`RegisterData`** transaction, downloadable as a structured compliance bundle (`GET /api/compliance/eu-ai-act-art12/{evidence_id}`).
+  - **`impact_treasury` (`<13197, 0>`)** enforces on-chain **Bounded Spends** (max single tx cap, total budget cap, expiry timestamp, whitelisted-only causes), designed to plug directly into Concordium's 2027 Protocol-Level Locks.
+- **Workshop 5 — Blockchain Without Crypto (Zero-Wallet UX):** Households and SMEs never install a browser wallet or hold gas. Each user configures an **Autonomous Personal Agent Impact Vault** routing earned CCD across *Community Air Sensors for Schools*, *Verified Local Reforestation*, and a *Personal Agent Reserve* (x402 / eco-rebates).
+- **Workshop 6 — Full Agent Stack (`A2A` + `Agent Registry MCP` 5-Check Gate):** Exposes `POST /a2a` (JSON-RPC 2.0) and runs all **5 Concordium verification checks** (`trusted_registry`, `active_status`, `same_url`, `same_bytes_hash`, `same_owner`) via `POST /api/mcp/verify-agent`, automatically blocking unverified rogue agents with `HTTP 403`.
 
 ---
 

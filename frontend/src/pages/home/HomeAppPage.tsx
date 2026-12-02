@@ -6,9 +6,17 @@ import { AlertCircle, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck, ScanSearc
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useState } from 'react';
 import { AgentCardDialog } from '@/components/shared/AgentCardDialog';
+import { AgentCommercePanel } from '@/components/shared/AgentCommercePanel';
 import { Dialog } from '@/components/shared/Dialog';
+import { ImpactVaultPanel } from '@/components/shared/ImpactVaultPanel';
 import { Markdown } from '@/components/shared/Markdown';
-import { useAgentCard, useAgentStatus, useRecentTelemetry, useScenarioConsole } from '@/hooks/useVera';
+import {
+  useAgentCard,
+  useAgentStatus,
+  useImpactTreasury,
+  useRecentTelemetry,
+  useScenarioConsole,
+} from '@/hooks/useVera';
 import { contractLabel, contractUrl } from '@/lib/format';
 import { useViewMode } from '@/hooks/useViewMode';
 import { recoveryLimit } from '@/data/status';
@@ -59,10 +67,18 @@ export function HomeAppPage() {
   const { status } = useAgentStatus();
   const agentCard = useAgentCard();
   const telemetry = useRecentTelemetry(12);
+  const treasury = useImpactTreasury();
   const sc = useScenarioConsole('home_air');
   const [reportOpen, setReportOpen] = useState(false);
   const [view, setView] = useViewMode();
   const { lang } = useI18n();
+
+  useEffect(() => {
+    if (sc.settledAttempt) {
+      void treasury.reload();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sc.settledAttempt?.at]);
 
   useEffect(() => {
     try {
@@ -126,6 +142,15 @@ export function HomeAppPage() {
                 copy={c.chart}
                 data={sc.data}
                 simple={{ title: c.simple.chartTitle, subtitle: c.simple.chartSub, threshold: c.simple.freshZone, unit: c.simple.airIndex }}
+              />
+
+              <ImpactVaultPanel
+                theme="home"
+                treasury={treasury.data}
+                split={sc.impactSplit}
+                onChangeSplit={sc.setImpactSplit}
+                settledResult={sc.settledAttempt?.result ?? null}
+                status={status}
               />
 
               <div className="grid gap-5 lg:grid-cols-12">
@@ -201,6 +226,15 @@ export function HomeAppPage() {
                 onReplay={sc.replay}
               />
 
+              <ImpactVaultPanel
+                theme="home"
+                treasury={treasury.data}
+                split={sc.impactSplit}
+                onChangeSplit={sc.setImpactSplit}
+                settledResult={sc.settledAttempt?.result ?? null}
+                status={status}
+              />
+
               <AirCycleChart copy={c.chart} data={sc.data} />
 
               <LineagePath copy={c.lineage} lineage={sc.data?.lineage ?? []} evaluation={ev} />
@@ -213,6 +247,8 @@ export function HomeAppPage() {
                   <AdvisorPanel copy={c.advisor} data={sc.data} status={status} onReadReport={() => setReportOpen(true)} />
                 </div>
               </div>
+
+              <AgentCommercePanel theme="home" scenario="home_air" />
             </motion.div>
           )}
         </AnimatePresence>
@@ -223,7 +259,7 @@ export function HomeAppPage() {
             <div>
               <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] opacity-60">{c.footer.contracts}</div>
               <div className="flex flex-wrap gap-2">
-                {(['cis8004', 'cis8', 'evidence_registry', 'reward_pool'] as const).map((key) => (
+                {(['cis8004', 'cis8', 'evidence_registry', 'reward_pool', 'impact_treasury'] as const).map((key) => (
                   <a
                     key={key}
                     href={contractUrl(status?.contracts[key])}

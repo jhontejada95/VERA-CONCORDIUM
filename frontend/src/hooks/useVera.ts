@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { buildSettleBody, getAgentCard, getRecentTelemetry, getScenario, getStatus, postSettle } from '@/lib/api';
+import {
+  buildSettleBody,
+  getAgentCard,
+  getImpactTreasury,
+  getRecentTelemetry,
+  getScenario,
+  getStatus,
+  postSettle,
+} from '@/lib/api';
 import type {
   AgentCardState,
   AgentStatusResponse,
+  ImpactSplit,
+  ImpactTreasuryResponse,
   JuryCaseKind,
   ScenarioKind,
   ScenarioResponse,
@@ -94,6 +104,38 @@ export interface SettlementAttempt {
   readonly at: number;
 }
 
+export const DEFAULT_IMPACT_SPLIT: ImpactSplit = {
+  sensors_bps: 5000,
+  reforestation_bps: 3000,
+  reserve_bps: 2000,
+};
+
+/* ───────── /api/impact-treasury ───────── */
+
+export function useImpactTreasury() {
+  const [data, setData] = useState<ImpactTreasuryResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setData(await getImpactTreasury());
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err, 'Impact Treasury unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return { data, error, loading, reload: load };
+}
+
 export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCaseKind = 'eligible') {
   const [juryCase, setJuryCase] = useState<JuryCaseKind>(initialCase);
   const [data, setData] = useState<ScenarioResponse | null>(null);
@@ -101,6 +143,7 @@ export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCase
   const [settling, setSettling] = useState<'settle' | 'replay' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempts, setAttempts] = useState<readonly SettlementAttempt[]>([]);
+  const [impactSplit, setImpactSplit] = useState<ImpactSplit>(DEFAULT_IMPACT_SPLIT);
   const lastSettledKey = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -149,7 +192,7 @@ export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCase
       setSettling(kind);
       setError(null);
       try {
-        const result = await postSettle(buildSettleBody(scenario, juryCase, key));
+        const result = await postSettle(buildSettleBody(scenario, juryCase, key, impactSplit));
         if (result.settled) lastSettledKey.current = result.evidence_id;
         setAttempts((prev) => [{ kind, result, at: Date.now() }, ...prev]);
         setData((prev) =>
@@ -161,7 +204,7 @@ export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCase
         setSettling(null);
       }
     },
-    [data, juryCase, scenario]
+    [data, impactSplit, juryCase, scenario]
   );
 
   const lastAttempt = attempts[0] ?? null;
@@ -176,6 +219,8 @@ export function useScenarioConsole(scenario: ScenarioKind, initialCase: JuryCase
     attempts,
     lastAttempt,
     settledAttempt,
+    impactSplit,
+    setImpactSplit,
     canReplay: Boolean(settledAttempt),
     selectCase,
     settle: () => void run('settle'),
