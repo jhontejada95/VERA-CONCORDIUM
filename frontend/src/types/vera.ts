@@ -30,6 +30,7 @@ export interface AgentStatusResponse {
   readonly agent_card_hash: string;
   readonly explorer_base_url: string;
   readonly mode: 'testnet_simulated' | 'testnet_live';
+  readonly live_requires_operator_token?: boolean;
 }
 
 export interface PolicyCheck {

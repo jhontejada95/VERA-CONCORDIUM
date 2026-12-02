@@ -21,6 +21,7 @@ import {
   loadConcordiumConfig,
   requireEnv,
   signAndSendTransaction,
+  submitContractUpdate,
   TransactionRejectedError,
 } from './client.js';
 
@@ -160,6 +161,24 @@ async function main() {
   const contractAddress = ContractAddress.create(BigInt(addr.index), BigInt(addr.subindex));
   console.log(`  Contract:  <${contractAddress.index},${contractAddress.subindex}>`);
   console.log(`  TxHash:    ${initTxHash}`);
+
+  // TODO-4: delegación opcional del rol operativo `agent` a una cuenta caliente
+  const hotAgentRaw = process.env.CONCORDIUM_HOT_AGENT_ADDRESS?.trim();
+  let setAgentTx: string | undefined;
+  if (hotAgentRaw) {
+    const hotAgent = AccountAddress.fromBase58(hotAgentRaw);
+    console.log(`\n[3/3] Delegando rol agent de impact_treasury a cuenta caliente: ${hotAgent.address}...`);
+    const delRes = await submitContractUpdate(client, {
+      contract: contractAddress,
+      receiveName: 'impact_treasury.set_agent',
+      parameterBytes: new Uint8Array(hotAgent.decodedAddress),
+      sender,
+      signer: loaded.signer,
+      waitForFinalization: true,
+    });
+    setAgentTx = delRes.transactionHash.toString();
+    console.log(`  TxHash:    ${setAgentTx}`);
+  }
 
   console.log(
     JSON.stringify(

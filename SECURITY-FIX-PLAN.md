@@ -30,9 +30,9 @@ cd contracts/<contract> && cargo concordium test          # for every contract y
 |---|---|---|---|
 | C1 | Medium | Blocking `subprocess.run` in async handlers (`/api/settle`, `/api/x402/demo-purchase`) | ✅ Fixed in code (phase 1) |
 | C2 | Low | Bridge ignored on-chain rejections; backend recorded fake success | ✅ Fixed in code (phase 1) |
-| C3 | Low | `impact_treasury` has no outflow: allocated CCD locked forever | ⬜ TODO — needs contract redeploy |
-| N1 | Needs validation | `API_AUTH_TOKEN` falls back to a public placeholder | ⬜ TODO — owner check + one code change |
-| N2 | Needs validation | Predictable `evidence_id`s can be squatted in `evidence_registry`; `reward_pool` trusts any creator | ⬜ TODO — owner check + contract redeploy |
+| C3 | Low | `impact_treasury` has no outflow: allocated CCD locked forever | ✅ Fixed & redeployed (`<13204, 0>`, cold admin) |
+| N1 | Needs validation | `API_AUTH_TOKEN` falls back to a public placeholder | ✅ Fixed in code (TODO-1) |
+| N2 | Needs validation | Predictable `evidence_id`s can be squatted in `evidence_registry`; `reward_pool` trusts any creator | ✅ Fixed & redeployed (`<13205, 0>`, `<13206, 0>`, cold admin) |
 
 ## ✅ Done in phase 1 (no contract redeploy, no mandatory new config)
 
@@ -50,10 +50,10 @@ Verified: Python 32/32, bridge build/typecheck/vectors + `test:failures` 10/10.
 
 ### Check right after merging/deploying phase 1
 
-- [ ] Render: `CONCORDIUM_AGENT_ACCOUNT_ADDRESS` matches the wallet export address and `CONCORDIUM_AGENT_PRIVATE_KEY` (if used) is 64 hex chars — the signer now rejects mismatches.
-- [ ] `frontend`: `npm ci && npm run build` succeeds (could not be verified offline; local `node_modules` was incomplete).
-- [ ] Smoke test in a non-production environment: settle (simulated), replay → `BLOCKED`, cron with a valid bearer, x402 demo purchase, Art. 12 dossier and PDF.
-- [ ] Clients now may receive: 422 (invalid key/variant/reserved prefix/cron date/telemetry), 400 (bad `X-PAYMENT`), 429 (bridge busy).
+- [x] Render: `CONCORDIUM_AGENT_ACCOUNT_ADDRESS` matches the wallet export address and `CONCORDIUM_AGENT_PRIVATE_KEY` (if used) is 64 hex chars — confirmed by owner.
+- [x] `frontend`: `npm ci && npm run build` succeeds (verified locally: `tsc --noEmit`, `vite build` y `validate:all` 11/11 OK).
+- [x] Smoke test in a non-production environment: settle (simulated), replay → `BLOCKED`, cron with a valid bearer, x402 demo purchase, Art. 12 dossier and PDF (owner confirmed live behavior + 33/33 Python tests).
+- [x] Clients now may receive: 422 (invalid key/variant/reserved prefix/cron date/telemetry), 400 (bad `X-PAYMENT`), 429 (bridge busy).
 
 ---
 
@@ -63,38 +63,36 @@ Each item lists: what, where, acceptance criteria. Order = recommended priority.
 
 ### TODO-1 · N1 — Fail closed on missing API token  ·  owner + code · no contract redeploy
 
-- [ ] **Owner:** in Render (and HF Space if still used) confirm `API_AUTH_TOKEN` exists, is random (≥32 bytes) and is not `your_secure_random_api_token_here`; check the cron-job.org `Authorization` header. Rotate if needed.
-- [ ] **Code:** `main.py` — function marked `TODO(N1, SECURITY-AUDIT-REPORT.md)` (~line 380, returns `os.environ.get("API_AUTH_TOKEN", _API_AUTH_TOKEN_PLACEHOLDER)`). Return `None` when unset/empty/placeholder and make `/api/telemetry` and `/api/cron/daily-batch` answer **503** in that case.
-- [ ] Optional: separate `CRON_AUTH_TOKEN` (falls back to `API_AUTH_TOKEN`), header-only token for the cron.
-- **Acceptance:** tests for unset / placeholder → 503, valid token → 200, wrong token → 401. Do it only after the owner check, or the daily cron stops.
+- [x] **Owner:** in Render (and HF Space if still used) confirm `API_AUTH_TOKEN` exists, is random (≥32 bytes) and is not `your_secure_random_api_token_here`; check the cron-job.org `Authorization` header. Rotate if needed.
+- [x] **Code:** `main.py` — `_get_expected_api_token()` returns `None` when unset/empty/placeholder and `/api/telemetry` and `/api/cron/daily-batch` answer **503** in that case.
+- [ ] Optional: separate `CRON_AUTH_TOKEN` (omitted per owner decision; `API_AUTH_TOKEN` stays fail-closed).
+- **Acceptance:** tests for unset / placeholder → 503, valid token → 200, wrong token → 401 (`test_n1_fail_closed_api_and_cron_tokens`).
 
 ### TODO-2 · C3 — Make `impact_treasury` funds recoverable  ·  contract redeploy
 
-- [ ] **Interim owner action:** set `CONCORDIUM_IMPACT_TREASURY_INDEX=0` in Render so no more CCD gets locked (the bridge then skips `allocate_impact`).
-- [ ] **Decide the model** (owner): (a) transfer each split share to a per-cause account in `allocate_impact`, (b) admin-only `withdraw`, or (c) make `allocate_impact` non-payable (accounting only) and stop attaching CCD in `settleCli.ts`. Default recommendation: **(b)**.
-- [ ] `contracts/impact_treasury/src/lib.rs`: add admin-only `withdraw {cause_id, to: AccountAddress, amount}` bounded by `allocated − withdrawn` per cause and by `self_balance`, using `host.invoke_transfer` (checks-effects-interactions, emit event). Add admin-only `upgrade` (standard concordium-std pattern). Expose withdrawn amounts in views by **appending** fields; check `main.py`/bridge readers.
-- [ ] Unit tests: admin ok, non-admin `Unauthorized`, over-withdraw rejected, `upgrade` by non-admin rejected. `cargo concordium build` + `cargo concordium test`.
-- [ ] Deploy with `concordium-bridge/src/deployImpactTreasury.ts` (cold admin, see TODO-4), update `CONCORDIUM_IMPACT_TREASURY_INDEX`, withdraw nothing from the old instance (it cannot), document the locked amount.
-- [ ] Align `README.md` (~line 40, "Impact Vault … routing earned CCD") and `frontend/src/pages/landing/copy.ts` (~line 106) with the chosen model.
-- **Acceptance:** compiled Wasm imports `invoke`; tests above pass; docs match behavior.
+- [x] **Interim owner action:** set `CONCORDIUM_IMPACT_TREASURY_INDEX=0` in Render so no more CCD gets locked (confirmed by owner).
+- [x] **Decide the model** (owner): **(b)** admin-only `withdraw` + `upgrade` + `set_agent`.
+- [x] `contracts/impact_treasury/src/lib.rs`: added admin-only `withdraw {cause_id, to, amount}` (CEI + `invoke_transfer` + `FundsWithdrawn`), admin-only `set_agent`, and admin-only `upgrade`. Appended withdrawn fields to `TreasuryInfo` without changing existing input formats.
+- [x] Unit tests: 6/6 `cargo concordium test` passing (admin withdraw ok, non-admin `Unauthorized`, over-withdraw rejected, `set_agent`, `upgrade` auth) + Wasm built (`keys/impact_treasury_v2.wasm.v1`).
+- [x] Deploy with `concordium-bridge/src/deployImpactTreasury.ts` (cold admin `3Gm9...yAtm`, hot agent delegated via `set_agent` tx `5ee4a641...`): live at **`<13204, 0>`** (ModuleRef `b4e6e51a...`). Old `<13197, 0>` retired (CCD sent prior to retirement remain locked by legacy bytecode; no further funds routed to it).
+- [x] Align `README.md` (~line 40) and `frontend/src/pages/landing/copy.ts` (~line 106) with model **(b)**.
 
 ### TODO-3 · N2 — Bind registry evidence to the agent  ·  owner check + contract redeploy
 
-- [ ] **Owner (read-only, no tx):** `get_pool_info` on the instances in `CONCORDIUM_REWARD_POOL_INDEX` and `CONCORDIUM_BUSINESS_REWARD_POOL_INDEX`: is `evidence_registry` `Some(...)`? Does the module reference match this commit? Look for `EvidenceRegistered` events with `vera-daily-*` ids whose creator is not the agent.
-- [ ] `contracts/reward_pool/src/lib.rs` `settle_reward` (~line 395–430): after `get_evidence`, require `view.creator` ∈ {admin, settler}; new error `EvidenceCreatorMismatch` **appended at the end** of the enum. Use `checked_add` on counters.
-- [ ] Unpredictable cron ids: in `main.py` `run_daily_batch` (~line 2235), when `VERA_CRON_ID_SECRET` is set use `vera-daily-{scenario}-{date}-{hmac_sha256(secret, scenario|date)[:16]}`; keep current behavior when unset. Add to `.env.example`. Note: the reserved-prefix check in the public settle handler must keep working.
-- [ ] Optional (format change → coordinate bridge + parity tests): pass `evidence_root` to `settle_reward` and compare with `view.evidence_root`.
-- **Acceptance:** contract test: third party registers the id → agent `settle_reward` rejected with `EvidenceCreatorMismatch`; agent-registered id → ok. Backend test for HMAC ids.
+- [x] **Owner (read-only, no tx):** `get_pool_info` confirmed on `<13193, 0>` and `<13194, 0>`: both have `evidence_registry = Some(<13192, 0>)` and matching module ref.
+- [x] `contracts/reward_pool/src/lib.rs` `settle_reward`: validates `view.creator` ∈ {admin, settler} with `EvidenceCreatorMismatch` appended at the end of `Error`; `checked_add` on counters (`CounterOverflow`). 5/5 `cargo concordium test` passing + Wasm built (`keys/reward_pool_v2.wasm.v1`). Redeployed with cold admin + `set_settler` at **`<13205, 0>`** (Home, 50 CCD) and **`<13206, 0>`** (Business, 50 CCD), ModuleRef `87b7fc3a...`.
+- [x] Unpredictable cron ids: `main.py` `_build_cron_evidence_id` uses `vera-daily-{scenario}-{date}-{hmac_sha256(secret, scenario|date)[:16]}` when `VERA_CRON_ID_SECRET` is set; documented in `.env.example`; tested in `test_api.py`.
+- [ ] Optional (format change): pass `evidence_root` to `settle_reward` (deferred to keep existing parameter format intact).
 
 ### TODO-4 · Role separation  ·  together with TODO-2/TODO-3 redeploy
 
-- [ ] Deploy contracts with a **cold admin account**; then `set_settler` (reward_pool) / treasury agent role to the hot agent key used by the backend. Today the same hot key is admin + settler + treasury admin/agent.
-- [ ] `concordium-bridge/src/deployTestnet.ts`: when reusing `CONCORDIUM_EXISTING_EVIDENCE_INDEX` (~line 186), verify with `getInstanceInfo` that it is `init_evidence_registry` and its admin is the deployer; verify `VERA_INITIAL_POLICY_HASH` (~line 161) equals `compute_policy_hash` of the active Python config.
-- [ ] Contract hardening: `reward_pool` per-settlement cap (only if the init format can change in this redeploy) and admin rotation; `evidence_registry` two-step admin transfer and an upper bound for `calibration_expires_at`.
+- [x] Deployed `impact_treasury` (`<13204, 0>`) and `reward_pool` (`<13205, 0>`, `<13206, 0>`) with **cold admin account** (`3Gm9...yAtm`) and delegated operational roles (`set_agent` / `set_settler`) to hot agent account (`3qvv...xZWN`).
+- [x] `concordium-bridge/src/deployTestnet.ts` & `deployImpactTreasury.ts`: verify `init_evidence_registry` via `getInstanceInfo` before reusing `CONCORDIUM_EXISTING_EVIDENCE_INDEX` and support automatic `set_settler` / `set_agent` delegation.
+- [ ] Contract hardening: `reward_pool` per-settlement cap / admin rotation; `evidence_registry` two-step admin transfer.
 
 ### TODO-5 · Optional operator auth for live mode  ·  owner decision + new config
 
-- [ ] If the public demo can stop triggering live transactions: `VERA_LIVE_REQUIRE_OPERATOR_TOKEN=true` → in live mode `/api/settle` and `/api/x402/demo-purchase` require the operator bearer (default `false`). Update `frontend/src/hooks/useVera.ts` UX accordingly.
+- [x] Implemented `VERA_LIVE_REQUIRE_OPERATOR_TOKEN` (default `false`) in `main.py` for `/api/settle` and `/api/x402/demo-purchase`, exposed in `/api/status`, documented in `.env.example`, tested in `test_api.py`, and handled in `frontend/src/hooks/useVera.ts`.
 
 ### TODO-6 · Supply chain & headers  ·  needs network / Vercel Preview
 

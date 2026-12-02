@@ -102,8 +102,8 @@ const en = {
         body: 'VERA explains what happened in plain words and gives you the one or two things worth doing next.',
       },
       {
-        title: 'Prove & route impact',
-        body: 'Results are sealed on Concordium and your personal agent routes earned CCD—zero wallet needed—into school air sensors, local reforestation, or your autonomous reserve.',
+        title: 'Prove & allocate impact',
+        body: 'Results are sealed on Concordium and your personal agent allocates earned CCD—zero wallet needed—into on-chain cause vaults (school sensors, reforestation, or agent reserve) with bounded spend rules and admin-controlled disbursement.',
       },
     ],
     note: 'No AI ever decides who gets paid. Fixed, public rules do, and you can inspect every one of them.',
@@ -328,8 +328,8 @@ const es: LandingCopy = {
         body: 'VERA explica lo que pasó en palabras simples y te da una o dos cosas que vale la pena hacer.',
       },
       {
-        title: 'Demuestra e impacta',
-        body: 'Los resultados se sellan en Concordium y tu agente personal enruta los CCD ganados —sin instalar billeteras— a sensores en escuelas, reforestación o tu reserva autónoma.',
+        title: 'Demuestra y asigna impacto',
+        body: 'Los resultados se sellan en Concordium y tu agente personal asigna los CCD ganados —sin instalar billeteras— en bóvedas on-chain por causa (sensores en escuelas, reforestación o reserva) con gasto acotado y desembolso controlado por admin.',
       },
     ],
     note: 'Ninguna IA decide a quién se le paga. Lo deciden reglas fijas y públicas, y puedes inspeccionar cada una.',

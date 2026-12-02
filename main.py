@@ -374,14 +374,53 @@ def _token_matches(provided: Optional[str], expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
-def _get_expected_api_token() -> str:
-    """Token esperado para telemetría y cron.
+def _get_expected_api_token() -> Optional[str]:
+    """Devuelve el token esperado para telemetría y cron en modo fail-closed.
 
-    TODO(N1, SECURITY-AUDIT-REPORT.md): fallar cerrado si `API_AUTH_TOKEN` no
-    existe o es igual al placeholder público. Hoy se mantiene el fallback para
-    no cambiar la configuración de producción sin verificarla antes.
+    Devuelve `None` si `API_AUTH_TOKEN` no existe, está vacío o coincide con el
+    placeholder público (N1), haciendo que los endpoints protegidos respondan 503.
     """
-    return os.environ.get("API_AUTH_TOKEN", _API_AUTH_TOKEN_PLACEHOLDER)
+    raw = os.environ.get("API_AUTH_TOKEN", "").strip()
+    if not raw or hmac.compare_digest(raw.encode("utf-8"), _API_AUTH_TOKEN_PLACEHOLDER.encode("utf-8")):
+        return None
+    return raw
+
+
+def _live_requires_operator_token() -> bool:
+    """True si los endpoints públicos en modo live exigen token de operador (TODO-5)."""
+    return _env_bool("VERA_LIVE_REQUIRE_OPERATOR_TOKEN", False)
+
+
+def _require_operator_token_if_live(authorization: Optional[str]) -> None:
+    """Exige `Authorization: Bearer <API_AUTH_TOKEN>` en modo live si está activado (TODO-5)."""
+    if not (_is_live_settlement_enabled() and _live_requires_operator_token()):
+        return
+    expected_token = _get_expected_api_token()
+    if expected_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación de operador no configurada en el servidor",
+        )
+    token = authorization.split(" ", 1)[1] if (authorization and authorization.startswith("Bearer ")) else None
+    if not _token_matches(token, expected_token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Modo live protegido: se requiere token de operador",
+        )
+
+
+def _build_cron_evidence_id(scenario: str, day_str: str) -> str:
+    """Genera el `evidence_id` diario del cron; usa sufijo HMAC si `VERA_CRON_ID_SECRET` existe (TODO-3)."""
+    base = f"vera-daily-{scenario}-{day_str}"
+    secret = os.environ.get("VERA_CRON_ID_SECRET", "").strip()
+    if not secret or secret == "YOUR_CRON_ID_SECRET_HERE":
+        return base
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        f"{scenario}|{day_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    return f"{base}-{digest}"
 
 
 def _normalize_idempotency_key(raw_key: Optional[str]) -> Optional[str]:
@@ -1091,6 +1130,7 @@ async def get_status() -> Dict[str, Any]:
         "agent_card_hash": _agent_card_sha256(card),
         "explorer_base_url": os.environ.get("CONCORDIUM_EXPLORER_BASE_URL", "https://testnet.ccdscan.io"),
         "mode": "testnet_live" if _is_live_settlement_enabled() else "testnet_simulated",
+        "live_requires_operator_token": _live_requires_operator_token(),
     }
 
 
@@ -1147,11 +1187,15 @@ async def scenario_business(
 
 
 @app.post("/api/settle")
-async def settle_scenario(payload: SettleRequest) -> Dict[str, Any]:
+async def settle_scenario(
+    payload: SettleRequest,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
     """Evalúa el escenario y liquida de forma idempotente en Reward Pool (con anti-replay).
 
     Handler HTTP público: el prefijo `vera-daily-` queda reservado para el cron.
     """
+    _require_operator_token_if_live(authorization)
     normalized_key = _normalize_idempotency_key(payload.idempotency_key)
     if normalized_key is not None and _is_reserved_idempotency_key(normalized_key):
         raise HTTPException(
@@ -1855,8 +1899,12 @@ class X402DemoPurchaseRequest(BaseModel):
 
 
 @app.post("/api/x402/demo-purchase")
-async def x402_demo_purchase(payload: Optional[X402DemoPurchaseRequest] = None) -> JSONResponse:
+async def x402_demo_purchase(
+    payload: Optional[X402DemoPurchaseRequest] = None,
+    authorization: Optional[str] = Header(None),
+) -> JSONResponse:
     """Simulador real en vivo del flujo de 4 pasos x402 con pago TransferWithMemo en Testnet."""
+    _require_operator_token_if_live(authorization)
     cfg = VeraConfig.from_env()
     req = payload or X402DemoPurchaseRequest()
 
@@ -2086,6 +2134,11 @@ async def receive_telemetry(
 ) -> Dict[str, Any]:
     """Recepción autenticada de telemetría IoT desde ESP8266/ESP32."""
     expected_token = _get_expected_api_token()
+    if expected_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación de API no configurada en el servidor",
+        )
     if authorization and authorization.startswith("Bearer "):
         token: Any = authorization.split(" ", 1)[1]
     else:
@@ -2189,6 +2242,11 @@ async def run_daily_batch(
     generadas automáticamente se marcan explícitamente como `synthetic_declared`.
     """
     expected_token = _get_expected_api_token()
+    if expected_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación de cron no configurada en el servidor",
+        )
     token = authorization.split(" ", 1)[1] if (authorization and authorization.startswith("Bearer ")) else None
     if not _token_matches(token, expected_token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token no autorizado")
@@ -2232,8 +2290,8 @@ async def run_daily_batch(
     finally:
         conn.close()
 
-    home_key = f"vera-daily-home-{day_str}"
-    business_key = f"vera-daily-business-{day_str}"
+    home_key = _build_cron_evidence_id("home", day_str)
+    business_key = _build_cron_evidence_id("business", day_str)
 
     home_res: Dict[str, Any] = {"skipped": True}
     business_res: Dict[str, Any] = {"skipped": True}

@@ -713,6 +713,149 @@ class TestVeraFastApi(unittest.TestCase):
         self.assertFalse(main._token_matches(None, "abc"))
         self.assertTrue(main._token_matches("ñ", "ñ"))
 
+    def test_n1_fail_closed_api_and_cron_tokens(self) -> None:
+        sample = {
+            "device_id": "esp8266-n1-01",
+            "raw_signal": 310.0,
+            "lat": 6.2442,
+            "lon": -75.5812,
+            "sequence": 1,
+        }
+        # 1. Sin API_AUTH_TOKEN ni CRON_AUTH_TOKEN → 503 fail-closed
+        env_without_tokens = {
+            k: v for k, v in os.environ.items() if k not in {"API_AUTH_TOKEN", "CRON_AUTH_TOKEN"}
+        }
+        with mock.patch.dict(os.environ, env_without_tokens, clear=True):
+            res_tel = self.client.post(
+                "/api/telemetry",
+                json=sample,
+                headers={"Authorization": f"Bearer {main._API_AUTH_TOKEN_PLACEHOLDER}"},
+            )
+            res_cron = self.client.post(
+                "/api/cron/daily-batch",
+                json={"settle_onchain": False},
+                headers={"Authorization": f"Bearer {main._API_AUTH_TOKEN_PLACEHOLDER}"},
+            )
+        self.assertEqual(res_tel.status_code, 503)
+        self.assertEqual(res_cron.status_code, 503)
+
+        # 2. API_AUTH_TOKEN igual al placeholder público → 503 fail-closed
+        with mock.patch.dict(
+            os.environ,
+            {"API_AUTH_TOKEN": main._API_AUTH_TOKEN_PLACEHOLDER, "CRON_AUTH_TOKEN": ""},
+        ):
+            res_tel_ph = self.client.post(
+                "/api/telemetry",
+                json=sample,
+                headers={"Authorization": f"Bearer {main._API_AUTH_TOKEN_PLACEHOLDER}"},
+            )
+            res_cron_ph = self.client.post(
+                "/api/cron/daily-batch",
+                json={"settle_onchain": False},
+                headers={"Authorization": f"Bearer {main._API_AUTH_TOKEN_PLACEHOLDER}"},
+            )
+        self.assertEqual(res_tel_ph.status_code, 503)
+        self.assertEqual(res_cron_ph.status_code, 503)
+
+        # 3. API_AUTH_TOKEN válido → 200 con token correcto, 401 con token incorrecto
+        with mock.patch.dict(
+            os.environ,
+            {"API_AUTH_TOKEN": "valid_api_token_1234567890", "CRON_AUTH_TOKEN": ""},
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/api/telemetry",
+                    json=sample,
+                    headers={"Authorization": "Bearer wrong_token"},
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/telemetry",
+                    json=sample,
+                    headers={"Authorization": "Bearer valid_api_token_1234567890"},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/cron/daily-batch",
+                    json={"settle_onchain": False},
+                    headers={"Authorization": "Bearer wrong_token"},
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/cron/daily-batch",
+                    json={"settle_onchain": False},
+                    headers={"Authorization": "Bearer valid_api_token_1234567890"},
+                ).status_code,
+                200,
+            )
+
+        # 4. TODO-3: VERA_CRON_ID_SECRET genera IDs HMAC no predecibles en /api/cron/daily-batch
+        with mock.patch.dict(
+            os.environ,
+            {
+                "API_AUTH_TOKEN": "valid_api_token_1234567890",
+                "VERA_CRON_ID_SECRET": "test_hmac_secret_xyz",
+            },
+        ):
+            cron_res = self.client.post(
+                "/api/cron/daily-batch",
+                json={"date": "2026-12-02", "settle_onchain": True},
+                headers={"Authorization": "Bearer valid_api_token_1234567890"},
+            )
+            self.assertEqual(cron_res.status_code, 200)
+            c_body = cron_res.json()
+            home_id = c_body["home_air"]["evidence_id"]
+            self.assertTrue(home_id.startswith("vera-daily-home-2026-12-02-"))
+            self.assertEqual(len(home_id), len("vera-daily-home-2026-12-02-") + 16)
+            # Prefijo reservado sigue bloqueado en /api/settle público
+            self.assertEqual(
+                self.client.post(
+                    "/api/settle",
+                    json={"scenario": "home_air", "variant": "valid", "idempotency_key": home_id},
+                ).status_code,
+                422,
+            )
+
+        # 5. TODO-5: VERA_LIVE_REQUIRE_OPERATOR_TOKEN protege /api/settle y /api/x402/demo-purchase en modo live
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CONCORDIUM_LIVE_SETTLEMENT": "true",
+                "CONCORDIUM_AGENT_PRIVATE_KEY": "a" * 64,
+                "VERA_LIVE_REQUIRE_OPERATOR_TOKEN": "true",
+                "API_AUTH_TOKEN": "valid_op_token_1234567890",
+            },
+        ):
+            self.assertTrue(self.client.get("/api/status").json()["live_requires_operator_token"])
+            # Sin cabecera Authorization → 401
+            self.assertEqual(
+                self.client.post(
+                    "/api/settle",
+                    json={"scenario": "home_air", "variant": "valid", "idempotency_key": "op-live-01"},
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/x402/demo-purchase",
+                    json={"scenario": "business", "buyer_mode": "verified_agent"},
+                ).status_code,
+                401,
+            )
+            # Con token de operador válido → pasa el gate de auth (falla o avanza según payload, nunca 401)
+            res_x402_rogue = self.client.post(
+                "/api/x402/demo-purchase",
+                json={"scenario": "business", "buyer_mode": "unverified_agent"},
+                headers={"Authorization": "Bearer valid_op_token_1234567890"},
+            )
+            self.assertEqual(res_x402_rogue.status_code, 403)
+
     def test_root_serves_react_spa_when_built(self) -> None:
         dist_index = main.FRONTEND_DIST_DIR / "index.html"
         res = self.client.get("/")
