@@ -11,11 +11,13 @@ import {
   CcdAmount,
   ContractAddress,
   ContractContext,
+  DataBlob,
   Energy,
   InstanceInfo,
   InvokeContractResult,
   Parameter,
   ReceiveName,
+  RegisterDataPayload,
   SequenceNumber,
   TransactionExpiry,
   TransactionHash,
@@ -44,6 +46,7 @@ export interface ConcordiumBridgeConfig {
   contracts: {
     evidenceRegistry?: ContractAddress.Type;
     rewardPool?: ContractAddress.Type;
+    impactTreasury?: ContractAddress.Type;
     cis8004?: ContractAddress.Type;
     cis8?: ContractAddress.Type;
   };
@@ -146,6 +149,7 @@ export function loadConcordiumConfig(
     contracts: {
       evidenceRegistry: getContractAddressFromEnv('CONCORDIUM_EVIDENCE_REGISTRY', env),
       rewardPool: getContractAddressFromEnv('CONCORDIUM_REWARD_POOL', env),
+      impactTreasury: getContractAddressFromEnv('CONCORDIUM_IMPACT_TREASURY', env),
       cis8004: getContractAddressFromEnv('CONCORDIUM_CIS8004', env),
       cis8: getContractAddressFromEnv('CONCORDIUM_CIS8', env),
     },
@@ -399,6 +403,56 @@ export async function submitContractUpdate(
     maxContractExecutionEnergy: params.maxContractExecutionEnergy,
     expiryMinutes: params.expiryMinutes,
   });
+
+  return signAndSendTransaction(
+    client,
+    tx,
+    loaded.signer,
+    params.waitForFinalization ?? true
+  );
+}
+
+export interface SubmitRegisterDataParams {
+  dataBytes: Uint8Array;
+  expiryMinutes?: number;
+  sender?: AccountAddress.Type;
+  signer?: AccountSigner;
+  waitForFinalization?: boolean;
+}
+
+/**
+ * Anchors raw bytes (e.g. a 32-byte SHA-256 EU AI Act Art. 12 audit log hash)
+ * directly on-chain using Concordium's native `RegisterData` transaction.
+ */
+export async function submitRegisterData(
+  client: ConcordiumGRPCNodeClient,
+  params: SubmitRegisterDataParams
+): Promise<SubmittedTransactionResult> {
+  const loaded = params.signer
+    ? { signer: params.signer, address: params.sender }
+    : loadAccountSignerFromEnv();
+  const senderAddress =
+    params.sender ??
+    loaded.address ??
+    AccountAddress.fromBase58(requireEnv('CONCORDIUM_AGENT_ACCOUNT_ADDRESS'));
+
+  const { nonce } = await client.getNextAccountNonce(senderAddress);
+  const copy = new Uint8Array(params.dataBytes.byteLength);
+  copy.set(params.dataBytes);
+
+  const payload: RegisterDataPayload = {
+    data: new DataBlob(copy.buffer),
+  };
+
+  const tx: AccountTransaction = {
+    type: AccountTransactionType.RegisterData,
+    header: {
+      sender: senderAddress,
+      nonce,
+      expiry: TransactionExpiry.futureMinutes(params.expiryMinutes ?? 5),
+    },
+    payload,
+  };
 
   return signAndSendTransaction(
     client,

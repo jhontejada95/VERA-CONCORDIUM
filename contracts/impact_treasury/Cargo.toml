@@ -1,0 +1,12 @@
+[package]
+name = "impact_treasury"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VERA Autonomous Impact Treasury with Bounded Spends for Concordium"
+
+[dependencies]
+concordium-std = "11"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
